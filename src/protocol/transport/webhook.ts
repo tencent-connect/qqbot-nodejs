@@ -20,7 +20,7 @@
  */
 
 import { dispatchEvent } from "../gateway/event-dispatcher.js";
-import type { Logger } from "../types.js";
+import { packetEventId, type EventPacket, type Logger } from "../types.js";
 import type {
   EventTransport,
   EventTransportCallbacks,
@@ -36,14 +36,6 @@ import { NodeHttpWebhookServer } from "./webhook-server-node.js";
 const OP_DISPATCH = 0;
 const OP_HTTP_CALLBACK_ACK = 12;
 const OP_VALIDATION = 13;
-
-interface WebhookPayload {
-  id?: string;
-  op: number;
-  d?: unknown;
-  s?: number;
-  t?: string;
-}
 
 export class WebhookTransport implements EventTransport {
   private readonly opts: WebhookTransportOptions;
@@ -105,9 +97,9 @@ export class WebhookTransport implements EventTransport {
 
   private async handleRequest(req: WebhookRequest): Promise<WebhookResponse> {
     // Parse body
-    let payload: WebhookPayload;
+    let payload: EventPacket;
     try {
-      payload = JSON.parse(req.body.toString("utf-8")) as WebhookPayload;
+      payload = JSON.parse(req.body.toString("utf-8")) as EventPacket;
     } catch {
       this.log?.warn?.(`[webhook] invalid JSON body`);
       return { status: 400, body: JSON.stringify({ error: "invalid json" }) };
@@ -160,7 +152,7 @@ export class WebhookTransport implements EventTransport {
 
   // ============ Validation handler (op:13) ============
 
-  private handleValidation(payload: WebhookPayload): WebhookResponse {
+  private handleValidation(payload: EventPacket): WebhookResponse {
     const d = payload.d as { plain_token?: string; event_ts?: string } | undefined;
 
     if (!d?.plain_token || !d?.event_ts) {
@@ -184,15 +176,17 @@ export class WebhookTransport implements EventTransport {
 
   // ============ Dispatch handler (op:0) ============
 
-  private async handleDispatch(payload: WebhookPayload): Promise<void> {
+  private async handleDispatch(payload: EventPacket): Promise<void> {
     const eventType = payload.t ?? "";
     const data = payload.d;
+    const eventId = packetEventId(payload.id);
 
     this.log?.debug?.(
       `[webhook] dispatch event: t=${eventType} payload=${JSON.stringify(data)}`,
     );
 
     const result = dispatchEvent(eventType, data, this.accountId, this.log);
+    const { onInteraction, onRawEvent } = this.callbacks;
 
     switch (result.action) {
       case "ready":
@@ -202,25 +196,30 @@ export class WebhookTransport implements EventTransport {
         this.callbacks.onResumed?.(result.data);
         break;
       case "message":
-        try {
-          await this.callbacks.onMessage(result.msg);
-        } catch (err) {
-          this.callbacks.onError?.(
-            err instanceof Error ? err : new Error(String(err)),
-          );
-        }
+        await this.invoke(() => this.callbacks.onMessage(result.msg));
         break;
       case "interaction":
-        try {
-          await this.callbacks.onInteraction?.(result.event);
-        } catch (err) {
-          this.callbacks.onError?.(
-            err instanceof Error ? err : new Error(String(err)),
-          );
-        }
+        // Interaction 有 handler → 调用；否则 fallback 到 rawEvent（与 WebSocket 一致）
+        await this.invoke(() =>
+          onInteraction
+            ? onInteraction(result.event, eventId)
+            : onRawEvent?.(eventType, data, eventId),
+        );
+        break;
+      case "raw":
+        await this.invoke(() => onRawEvent?.(result.type, result.data, eventId));
         break;
       case "ignore":
         break;
+    }
+  }
+
+  /** Await an optional callback; a throw is routed to `onError`. */
+  private async invoke(callback: () => void | Promise<void> | undefined): Promise<void> {
+    try {
+      await callback();
+    } catch (err) {
+      this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   }
 }

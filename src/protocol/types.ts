@@ -199,44 +199,88 @@ export interface InlineKeyboard {
 
 // ============ Interaction Event ============
 
+/**
+ * Boundary type: forwarded to consumers as the gateway sends it (open to
+ * additive fields). A closed `InboundInteraction` domain model can be
+ * introduced later if field-level tooling ever needs it.
+ */
 export interface InteractionEvent {
-  /**
-   * Boundary type: forwarded to consumers as the gateway sends it (open to
-   * additive fields). A closed `InboundInteraction` domain model can be
-   * introduced later if field-level tooling ever needs it.
-   */
+  /** Event id, used for passive replies and the interaction callback. */
   id: string;
+  /** See `InteractionType`. */
   type: number;
+  /** `c2c` | `group` | `guild`. */
   scene?: string;
+  /** 0 = guild, 1 = group, 2 = c2c. */
   chat_type?: number;
   timestamp?: string;
+  /** Guild scene only. */
   guild_id?: string;
+  /** Guild scene only. */
   channel_id?: string;
+  /** C2C scene only. */
   user_openid?: string;
+  /** Group scene only. */
   group_openid?: string;
+  /** Group scene only. */
   group_member_openid?: string;
   version: number;
+  /** Bot AppID. */
+  application_id?: string;
   data: {
-    type: number;
+    type?: number;
     resolved: {
       button_data?: string;
       button_id?: string;
+      /** Guild scene only. */
       user_id?: string;
+      /** Type 12 only. */
       feature_id?: string;
       message_id?: string;
+      /** Type 13 only: `LIKE` | `UNLIKE`. */
+      feedback_opt?: string;
+      /** Type 13 only. */
+      checked?: number;
+      /** Deprecated types 15 / 16 only. */
+      action?: string;
+      /** Types 18 / 19 only. */
+      authorize_data?: { opt_scene?: string; scope?: string } & OpenFields;
     } & OpenFields;
   } & OpenFields;
   /** Platform-added fields not declared here. */
   [key: string]: unknown;
 }
 
-// ============ Gateway WebSocket Types ============
+// ============ Event Packet ============
 
-export interface WSPayload {
+/**
+ * Event packet delivered over WebSocket or webhook: `{ op, t, d, s?, id? }`.
+ */
+export interface EventPacket {
   op: number;
   d: unknown;
   s?: number;
   t?: string;
+  /** Outer event id, sent back as `event_id` on passive replies. */
+  id?: string;
+}
+
+/** @deprecated Renamed to `EventPacket`; the packet shape is shared by WebSocket and webhook. */
+export type WSPayload = EventPacket;
+
+/** Outer packet `id` to send back as `event_id` on passive replies. Empty when absent. */
+export function packetEventId(id: unknown): string {
+  return typeof id === "string" ? id : "";
+}
+
+/** c2c / group peer of an event payload: `group_openid` → group, else `openid` / `user_openid` → c2c; `undefined` otherwise. */
+export function eventPeer(data: unknown): { scope: ChatScope; targetId: string } | undefined {
+  const record = data as Record<string, unknown> | null | undefined;
+  const groupId = record?.group_openid;
+  if (typeof groupId === "string" && groupId) return { scope: "group", targetId: groupId };
+  const userId = record?.openid ?? record?.user_openid;
+  if (typeof userId === "string" && userId) return { scope: "c2c", targetId: userId };
+  return undefined;
 }
 
 export interface RawMessageAttachment {

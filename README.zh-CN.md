@@ -168,7 +168,7 @@ bot.on("resumed", () => console.log("reconnected"));
 bot.on("disconnected", ({ code, willReconnect }) => console.log("closed", code, willReconnect));
 bot.on("error", (err) => console.error(err)); // 可恢复的错误，不会结束 start()
 bot.on("message", (ctx, msg) => { /* C2C / Group / Guild / DM */ });
-bot.on("interaction", (ctx, event) => { /* button click etc. */ });
+bot.on("interaction", (ctx, event) => { /* 按钮点击；ctx.replyTarget 可直接用于被动回复 */ });
 ```
 
 ### 7. 生命周期

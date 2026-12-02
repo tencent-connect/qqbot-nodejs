@@ -179,6 +179,15 @@ function parseRefIndices(
   return { refMsgIdx, msgIdx };
 }
 
+const INTERACTION_EVENT_PREFIX = "INTERACTION_CREATE:";
+
+/** `event_id` for passive replies when the packet has no outer `id`: `INTERACTION_CREATE:{interactionId}`. */
+export function interactionEventId(interactionId: string): string {
+  return interactionId.startsWith(INTERACTION_EVENT_PREFIX)
+    ? interactionId
+    : `${INTERACTION_EVENT_PREFIX}${interactionId}`;
+}
+
 export function dispatchEvent(
   eventType: string,
   data: unknown,

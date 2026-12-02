@@ -9,6 +9,8 @@ import {
   signValidationResponse,
 } from "../src/protocol/transport/webhook-verify.js";
 import { WebhookTransport } from "../src/protocol/transport/webhook.js";
+import { QQBot } from "../src/index.js";
+import { outcome } from "./helpers/fake-gateway.js";
 import type {
   EventTransportCallbacks,
   WebhookServerAdapter,
@@ -264,6 +266,7 @@ describe("WebhookTransport", () => {
     const startPromise = transport.start();
 
     const eventPayload = {
+      id: "INTERACTION_CREATE:int-1",
       op: 0,
       t: "INTERACTION_CREATE",
       d: { id: "int-1", type: 11, data: {} },
@@ -274,8 +277,120 @@ describe("WebhookTransport", () => {
 
     expect(res.status).toBe(200);
     expect(onInteraction).toHaveBeenCalledOnce();
+    expect(onInteraction.mock.calls[0]?.[0]).toMatchObject({ id: "int-1" });
+    expect(onInteraction.mock.calls[0]?.[1]).toBe("INTERACTION_CREATE:int-1");
 
     transport.stop();
     await startPromise;
+  });
+
+  it("forwards raw events with the outer packet id", async () => {
+    const server = new FakeServer();
+    const onRawEvent = vi.fn();
+    const callbacks: EventTransportCallbacks = { onMessage: vi.fn(), onRawEvent };
+    const transport = new WebhookTransport(
+      { appId: TEST_APP_ID, appSecret: TEST_SECRET, server },
+      callbacks,
+    );
+
+    const startPromise = transport.start();
+
+    const eventPayload = {
+      id: "FRIEND_ADD:user-1",
+      op: 0,
+      t: "FRIEND_ADD",
+      d: { openid: "user-1" },
+    };
+
+    const res = await server.invoke(makeSignedRequest(JSON.stringify(eventPayload), TEST_SECRET));
+
+    expect(res.status).toBe(200);
+    expect(onRawEvent).toHaveBeenCalledOnce();
+    expect(onRawEvent.mock.calls[0]).toEqual(["FRIEND_ADD", { openid: "user-1" }, "FRIEND_ADD:user-1"]);
+
+    transport.stop();
+    await startPromise;
+  });
+
+  it("falls back to onRawEvent for interactions when no onInteraction handler is set", async () => {
+    const server = new FakeServer();
+    const onRawEvent = vi.fn();
+    const callbacks: EventTransportCallbacks = { onMessage: vi.fn(), onRawEvent };
+    const transport = new WebhookTransport(
+      { appId: TEST_APP_ID, appSecret: TEST_SECRET, server },
+      callbacks,
+    );
+
+    const startPromise = transport.start();
+
+    const eventPayload = {
+      id: "INTERACTION_CREATE:int-1",
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: { id: "int-1", type: 11, data: {} },
+    };
+
+    await server.invoke(makeSignedRequest(JSON.stringify(eventPayload), TEST_SECRET));
+
+    expect(onRawEvent).toHaveBeenCalledOnce();
+    expect(onRawEvent.mock.calls[0]).toEqual(["INTERACTION_CREATE", { id: "int-1", type: 11, data: {} }, "INTERACTION_CREATE:int-1"]);
+
+    transport.stop();
+    await startPromise;
+  });
+
+  it("routes a throwing callback to onError", async () => {
+    const server = new FakeServer();
+    const onError = vi.fn();
+    const callbacks: EventTransportCallbacks = {
+      onMessage: vi.fn().mockRejectedValue(new Error("boom")),
+      onError,
+    };
+    const transport = new WebhookTransport(
+      { appId: TEST_APP_ID, appSecret: TEST_SECRET, server },
+      callbacks,
+    );
+
+    const startPromise = transport.start();
+
+    const eventPayload = {
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { id: "msg-1", content: "hello", author: { user_openid: "user-1" } },
+    };
+    const res = await server.invoke(makeSignedRequest(JSON.stringify(eventPayload), TEST_SECRET));
+
+    expect(res.status).toBe(200);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "boom" }));
+
+    transport.stop();
+    await startPromise;
+  });
+});
+
+describe("QQBot over webhook", () => {
+  it("emits rawEvent with the outer packet id", async () => {
+    const server = new FakeServer();
+    const bot = new QQBot({
+      appId: TEST_APP_ID,
+      appSecret: TEST_SECRET,
+      transport: "webhook",
+      webhook: { server },
+    });
+    vi.spyOn(bot.tokenManager, "getAccessToken").mockResolvedValue("test-token");
+    const onRawEvent = vi.fn();
+    bot.on("rawEvent", onRawEvent);
+    const run = outcome(bot.start());
+    await vi.waitFor(() => expect(server.handler).not.toBeNull());
+
+    const eventPayload = { id: "GROUP_MEMBER_ADD:g1", op: 0, t: "GROUP_MEMBER_ADD", d: { group_openid: "g1" } };
+    await server.invoke(makeSignedRequest(JSON.stringify(eventPayload), TEST_SECRET));
+
+    expect(onRawEvent).toHaveBeenCalledOnce();
+    expect(onRawEvent.mock.calls[0]?.[0]).toMatchObject({ eventType: "GROUP_MEMBER_ADD", eventId: "GROUP_MEMBER_ADD:g1" });
+
+    bot.stop();
+    await vi.waitFor(() => expect(run.status).toBe("resolved"));
+    vi.restoreAllMocks();
   });
 });

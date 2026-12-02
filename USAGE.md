@@ -126,7 +126,8 @@ const bot = new QQBot({ appId, appSecret });
 interface ReplyTarget {
   scope: "c2c" | "group";  // 私聊 or 群聊
   targetId: string;        // c2c 时是 user openid；group 时是 group openid
-  msgId?: string;          // 关联的入站消息 id（被动回复时必带）
+  msgId?: string;          // 关联的入站消息 id（回复消息时带）
+  eventId?: string;        // 关联的事件包 id（回复交互事件时带，作为 event_id 发送）
 }
 ```
 
@@ -138,12 +139,17 @@ bot.on("message", async (ctx, msg) => {
 });
 ```
 
-`msgId` 的存在与否决定消息是 **被动回复** 还是 **主动推送**：
+交互事件（按钮点击等）同样会派生 `ctx.replyTarget`，见 §12。
 
-| 场景 | `msgId` | 行为 |
+`msgId` / `eventId` 的存在与否决定消息是 **被动回复** 还是 **主动推送**：
+
+| 场景 | 锚点 | 行为 |
 | :--- | :--- | :--- |
-| 用户发消息后机器人立刻回 | 有 | 被动回复（关联入站消息生命周期） |
+| 用户发消息后机器人立刻回 | `msgId` | 被动回复（关联入站消息生命周期） |
+| 用户点击按钮后机器人回复 | `eventId` | 被动回复（响应该事件，`event_id`） |
 | 机器人主动 push 一条消息 | 无 | 主动消息（受 QQ 平台主动消息额度限制） |
+
+> 两者同时存在时以 `msgId` 为准、忽略 `eventId`——QQ 平台要求 `msg_id` 与 `event_id` 互斥。
 
 ### 5.3 `QQBotInboundMessage`
 
@@ -322,8 +328,8 @@ bot
 await bot.sendText(target, "hello world");
 ```
 
-- `target.msgId` 存在 → 走「被动回复」路径，关联入站消息。
-- `target.msgId` 不存在 → 走「主动消息」路径（受额度限制）。
+- `target.msgId` 或 `target.eventId` 存在 → 走「被动回复」路径，关联入站消息 / 事件。
+- 两者都不存在 → 走「主动消息」路径（受额度限制）。
 
 ### 9.2 带按钮（inline keyboard）的文本
 
@@ -525,16 +531,30 @@ const stream = bot.openStream({
 
 ## 12. 交互事件（按钮）
 
-按钮被点击时，机器人会收到 `INTERACTION_CREATE` 事件：
+按钮被点击时，机器人会收到 `INTERACTION_CREATE` 事件。SDK 会派生好 `ctx.replyTarget`，直接用于被动回复：
 
 ```ts
 bot.on("interaction", async (ctx, event) => {
   console.log("按钮点击:", event.data.resolved.button_id, event.data.resolved.button_data);
 
-  // QQ 平台要求 5 秒内 ACK
-  await bot.acknowledgeInteraction(event.id, 0);  // 0=成功
+  // 仅 type=11（按钮）/ 12（快捷菜单）需要回应；同一 interaction_id 只能回应一次
+  if (event.type === 11 || event.type === 12) {
+    await bot.acknowledgeInteraction(event.id, 0);  // 0=成功
+  }
+
+  // 被动回复，不受主动消息额度限制
+  if (ctx.replyTarget) {
+    await bot.sendText(ctx.replyTarget, "已收到");
+  }
 });
 ```
+
+要点：
+
+- `ctx.eventId` 是事件包最外层的 `id`，被动回复时作为 `event_id` 发送；包没有外层 `id` 时 SDK 回退为 `INTERACTION_CREATE:{event.id}`。`event.id` 只用于 `acknowledgeInteraction`。
+- `ctx.replyTarget` 按场景派生：单聊 → `c2c` + `user_openid`，群聊 → `group` + `group_openid`；频道场景没有可回复的对端，为 `undefined`，使用前先判断。
+- `ctx.replyTarget` 与 `msg.replyTarget` 用法一致，`sendText` / `send` / `sendMarkdown` / `sendImage` 等发送 API 都接受它。
+- 事件类型常量见 `InteractionType`（`@tencent-connect/qqbot-nodejs/protocol`）。
 
 `acknowledgeInteraction(id, code)` 的 `code`：
 

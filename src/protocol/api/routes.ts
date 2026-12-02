@@ -60,3 +60,25 @@ export function getNextMsgSeq(_msgId: string): number {
   const random = Math.floor(Math.random() * 65536);
   return (timePart ^ random) % 65536;
 }
+
+/**
+ * `msg_seq` for an outbound message: a fresh number for every reply bound to
+ * `msgId` or `eventId` (so repeated replies are not deduplicated), `1` otherwise.
+ */
+export function resolveReplyMsgSeq(msgId: string | undefined, eventId: string | undefined): number {
+  const replyKey = msgId ?? eventId;
+  return replyKey ? getNextMsgSeq(replyKey) : 1;
+}
+
+/**
+ * Reply anchors to put on an outbound body. `msg_id` wins when both are set,
+ * so `event_id` is only ever sent for replies not anchored to a message.
+ */
+export function resolveReplyIds(
+  msgId: string | undefined,
+  eventId: string | undefined,
+): { msg_id?: string; event_id?: string } {
+  if (msgId) return { msg_id: msgId };
+  if (eventId) return { event_id: eventId };
+  return {};
+}
