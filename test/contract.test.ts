@@ -9,7 +9,8 @@
  */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { dispatchEvent } from '../src/protocol/gateway/event-dispatcher.js';
+import { dispatchEvent, interactionEventId } from '../src/protocol/gateway/event-dispatcher.js';
+import { eventPeer, packetEventId } from '../src/protocol/types.js';
 import type { MessageResponse, OpenFields } from '../src/protocol/types.js';
 
 const fixtures = JSON.parse(
@@ -65,6 +66,29 @@ describe('message event contract', () => {
     const result = dispatchEvent('INTERACTION_CREATE', fixtures.interaction!, 'bot');
     if (result.action !== 'interaction') throw new Error(`expected an interaction, got ${result.action}`);
     expect(result.event.data.resolved.new_flag).toBe(true);
+    expect(result.event.id).toBe(fixtures.interaction!.id);
+  });
+
+  it('prefixes an interaction id for passive replies', () => {
+    expect(interactionEventId('93df7589-cd29-46e6-aee7-292b0e09d127'))
+      .toBe('INTERACTION_CREATE:93df7589-cd29-46e6-aee7-292b0e09d127');
+    expect(interactionEventId('INTERACTION_CREATE:93df7589-cd29-46e6-aee7-292b0e09d127'))
+      .toBe('INTERACTION_CREATE:93df7589-cd29-46e6-aee7-292b0e09d127');
+  });
+
+  it('normalizes the outer packet id to a string', () => {
+    expect(packetEventId('FRIEND_ADD:u1')).toBe('FRIEND_ADD:u1');
+    expect(packetEventId(undefined)).toBe('');
+    expect(packetEventId(42)).toBe('');
+  });
+
+  it('derives the c2c / group peer of an event payload by field convention', () => {
+    expect(eventPeer({ group_openid: 'g1', member_openid: 'm1' })).toEqual({ scope: 'group', targetId: 'g1' });
+    expect(eventPeer({ openid: 'u1' })).toEqual({ scope: 'c2c', targetId: 'u1' });
+    expect(eventPeer({ user_openid: 'u2' })).toEqual({ scope: 'c2c', targetId: 'u2' });
+    expect(eventPeer({ guild_id: 'gd1', channel_id: 'ch1' })).toBeUndefined();
+    expect(eventPeer({ openid: 42 })).toBeUndefined();
+    expect(eventPeer(undefined)).toBeUndefined();
   });
 
   it('accepts additive fields on HTTP response types', () => {

@@ -1,3 +1,16 @@
+# 1.1.0 (unreleased)
+
+### 新特性
+
+* **sdk:** 交互事件新增 `ctx.eventId` 与开箱即用的 `ctx.replyTarget`，可直接被动回复（`event_id`）
+* **sdk:** `ReplyTarget` 新增 `eventId`；只带 `eventId` 的目标走被动回复而非主动消息
+* **webhook:** webhook 接入也能收到 `rawEvent`，与 WebSocket 一致
+
+### 行为变更
+
+* 目标同时带 `msgId` 与 `eventId` 时以 `msgId` 为准
+* `InteractionEvent.data.type` 改为可选；`WSPayload` 更名为 `EventPacket`（保留别名）
+
 # 1.0.6 (2026-11-23)
 
 ### 新特性

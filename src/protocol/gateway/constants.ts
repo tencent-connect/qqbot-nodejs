@@ -96,8 +96,20 @@ export const GatewayEvent = {
   MESSAGE_REACTION_REMOVE: "MESSAGE_REACTION_REMOVE",
 } as const;
 
-/** Interaction sub-types carried in `InteractionEvent.data.type`. */
+/** `InteractionEvent.type` values. Only 11 / 12 need `PUT /interactions/{id}`. */
 export const InteractionType = {
+  /** Message inline-keyboard button click. */
+  INLINE_KEYBOARD: 11,
+  /** C2C quick-menu callback. */
+  CALLBACK_COMMAND: 12,
+  /** Like / unlike feedback on a bot message. */
+  MESSAGE_FEEDBACK: 13,
+  /** Clear-session click. */
+  CLEAR_SESSION: 14,
+  /** User authorization (c2c push), per the docs' example. */
+  USER_AUTHORIZATION: 18,
+  /** Group authorization. Inferred: the docs only say "type=18/19 user/group". */
+  GROUP_AUTHORIZATION: 19,
   CONFIG_QUERY: 2001,
   CONFIG_UPDATE: 2002,
 } as const;

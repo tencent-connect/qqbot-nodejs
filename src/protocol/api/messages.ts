@@ -17,9 +17,10 @@ import {
   channelMessagePath,
   dmMessagePath,
   gatewayPath,
-  getNextMsgSeq,
   interactionPath,
   messagePath,
+  resolveReplyIds,
+  resolveReplyMsgSeq,
   streamMessagePath,
 } from "./routes.js";
 import { TokenManager } from "./token.js";
@@ -69,15 +70,17 @@ export class MessageApi {
     creds: Credentials,
     opts?: {
       msgId?: string;
+      eventId?: string;
       messageReference?: string;
       inlineKeyboard?: InlineKeyboard;
     },
   ): Promise<MessageResponse> {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const msgSeq = opts?.msgId ? getNextMsgSeq(opts.msgId) : 1;
+    const msgSeq = resolveReplyMsgSeq(opts?.msgId, opts?.eventId);
     const body = this.buildMessageBody(
       content,
       opts?.msgId,
+      opts?.eventId,
       msgSeq,
       opts?.messageReference,
       opts?.inlineKeyboard,
@@ -136,7 +139,7 @@ export class MessageApi {
   }): Promise<{ refIdx?: string }> {
     const inputSecond = opts.inputSecond ?? 60;
     const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
-    const msgSeq = opts.msgId ? getNextMsgSeq(opts.msgId) : 1;
+    const msgSeq = resolveReplyMsgSeq(opts.msgId, undefined);
     const response = await this.client.request<{ ext_info?: { ref_idx?: string } }>(
       token,
       "POST",
@@ -215,23 +218,24 @@ export class MessageApi {
   ): Promise<MessageResponse> {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const path = messagePath(scope, targetId);
+    const payload = this.normalizeReplyIds(body);
 
     // Auto-inject msg_seq if missing
-    if (body.msg_seq === undefined) {
-      body.msg_seq = body.msg_id ? getNextMsgSeq(body.msg_id as string) : 1;
+    if (payload.msg_seq === undefined) {
+      payload.msg_seq = resolveReplyMsgSeq(payload.msg_id as string | undefined, payload.event_id as string | undefined);
     }
     // Auto-detect msg_type if missing
-    if (body.msg_type === undefined) {
-      if (body.markdown) body.msg_type = 2;
-      else if (body.ark) body.msg_type = 3;
-      else if (body.embed) body.msg_type = 4;
-      else if (body.media) body.msg_type = 7;
-      else body.msg_type = 0;
+    if (payload.msg_type === undefined) {
+      if (payload.markdown) payload.msg_type = 2;
+      else if (payload.ark) payload.msg_type = 3;
+      else if (payload.embed) payload.msg_type = 4;
+      else if (payload.media) payload.msg_type = 7;
+      else payload.msg_type = 0;
     }
 
     // Remove undefined values
     const cleaned = Object.fromEntries(
-      Object.entries(body).filter(([, v]) => v !== undefined),
+      Object.entries(payload).filter(([, v]) => v !== undefined),
     );
 
     return this.sendAndNotify(
@@ -255,7 +259,7 @@ export class MessageApi {
   ): Promise<MessageResponse> {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const cleaned = Object.fromEntries(
-      Object.entries(body).filter(([, v]) => v !== undefined),
+      Object.entries(this.normalizeReplyIds(body)).filter(([, v]) => v !== undefined),
     );
     return this.client.request<MessageResponse>(
       token, "POST", channelMessagePath(channelId), cleaned,
@@ -272,7 +276,7 @@ export class MessageApi {
   ): Promise<MessageResponse> {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const cleaned = Object.fromEntries(
-      Object.entries(body).filter(([, v]) => v !== undefined),
+      Object.entries(this.normalizeReplyIds(body)).filter(([, v]) => v !== undefined),
     );
     return this.client.request<MessageResponse>(
       token, "POST", dmMessagePath(guildId), cleaned,
@@ -317,6 +321,7 @@ export class MessageApi {
   private buildMessageBody(
     content: string,
     msgId: string | undefined,
+    eventId: string | undefined,
     msgSeq: number,
     messageReference?: string,
     inlineKeyboard?: InlineKeyboard,
@@ -325,9 +330,7 @@ export class MessageApi {
       ? { markdown: { content }, msg_type: 2, msg_seq: msgSeq }
       : { content, msg_type: 0, msg_seq: msgSeq };
 
-    if (msgId) {
-      body.msg_id = msgId;
-    }
+    Object.assign(body, resolveReplyIds(msgId, eventId));
     if (messageReference && !this.markdownSupport) {
       body.message_reference = { message_id: messageReference };
     }
@@ -339,6 +342,16 @@ export class MessageApi {
 
   private buildProactiveBody(content: string): Record<string, unknown> {
     return this.markdownSupport ? { markdown: { content }, msg_type: 2 } : { content, msg_type: 0 };
+  }
+
+  /** Apply the `msg_id`-over-`event_id` rule; dropped anchors become `undefined` for the caller to strip. */
+  private normalizeReplyIds(body: Record<string, unknown>): Record<string, unknown> {
+    return {
+      ...body,
+      msg_id: undefined,
+      event_id: undefined,
+      ...resolveReplyIds(body.msg_id as string | undefined, body.event_id as string | undefined),
+    };
   }
 }
 

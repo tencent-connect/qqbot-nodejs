@@ -17,13 +17,18 @@ import type { InteractionEvent, Logger } from "../types.js";
 
 // ============ Callback interface ============
 
+/** Bound to a gateway / webhook packet. `eventId` is the outer packet `id` for passive replies (`event_id`). */
+export type InteractionHandler = (event: InteractionEvent, eventId: string) => void | Promise<void>;
+export type RawEventHandler = (type: string, data: unknown, eventId: string) => void | Promise<void>;
+
 /** Callbacks invoked by any transport when events arrive. */
 export interface EventTransportCallbacks {
   onReady?: (data: unknown) => void;
   onResumed?: (data: unknown) => void;
   onError?: (error: Error) => void;
   onMessage: (msg: InboundMessage) => void | Promise<void>;
-  onInteraction?: (event: InteractionEvent) => void | Promise<void>;
+  onInteraction?: InteractionHandler;
+  onRawEvent?: RawEventHandler;
 }
 
 // ============ Transport interface ============

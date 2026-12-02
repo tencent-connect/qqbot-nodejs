@@ -3,6 +3,16 @@ import { GatewayError, GatewayErrorCode, QQBot, type QQBotOptions } from '../src
 import type { EventTransport } from '../src/protocol/transport/types.js';
 import { FAST_RETRY, OP, outcome, startFakeGateway, type FakeGateway } from './helpers/fake-gateway.js';
 
+const msgSeqMock = vi.hoisted(() => {
+  let counter = 0;
+  return { resolveReplyMsgSeq: vi.fn(() => ++counter) };
+});
+
+vi.mock('../src/protocol/api/routes.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/protocol/api/routes.js')>()),
+  resolveReplyMsgSeq: msgSeqMock.resolveReplyMsgSeq,
+}));
+
 describe('QQBot construction', () => {
   it('throws when appId is missing', () => {
     expect(() => new QQBot({ appId: '', appSecret: 'x' })).toThrow(/appId/);
@@ -362,5 +372,107 @@ describe('QQBot lifecycle', () => {
 
     await vi.waitFor(() => expect(run.status).toBe('resolved'));
     expect(transport.stop).toHaveBeenCalledOnce();
+  });
+
+  it('exposes the outer packet id on interaction and raw contexts, with a prefixed fallback', async () => {
+    const bot = createBot();
+    const onInteraction = vi.fn();
+    const onRawEvent = vi.fn();
+    bot.on('interaction', onInteraction).on('rawEvent', onRawEvent);
+    const run = outcome(bot.start());
+    await vi.waitFor(() => expect(gw.sockets.length).toBe(1));
+
+    const ws = gw.sockets[0];
+    ws.send(JSON.stringify({ op: OP.DISPATCH, id: 'INTERACTION_CREATE:i1', t: 'INTERACTION_CREATE', s: 2, d: { id: 'i1', type: 11, group_openid: 'g9', data: {} } }));
+    ws.send(JSON.stringify({ op: OP.DISPATCH, id: '', t: 'INTERACTION_CREATE', s: 3, d: { id: 'i2', type: 11, user_openid: 'u9', data: {} } }));
+    ws.send(JSON.stringify({ op: OP.DISPATCH, id: 'INTERACTION_CREATE:i3', t: 'INTERACTION_CREATE', s: 4, d: { id: 'i3', type: 11, guild_id: 'gd1', channel_id: 'ch1', data: {} } }));
+    ws.send(JSON.stringify({ op: OP.DISPATCH, id: 'FRIEND_ADD:u1', t: 'FRIEND_ADD', s: 5, d: { openid: 'u1' } }));
+    ws.send(JSON.stringify({ op: OP.DISPATCH, t: 'GROUP_MEMBER_ADD', s: 6, d: { group_openid: 'g1' } }));
+
+    await vi.waitFor(() => expect(onInteraction).toHaveBeenCalledTimes(3));
+    const interactionCtxs = onInteraction.mock.calls.map((call) => call[0]);
+    expect(interactionCtxs.map((ctx) => ctx.eventId)).toEqual(['INTERACTION_CREATE:i1', 'INTERACTION_CREATE:i2', 'INTERACTION_CREATE:i3']);
+    expect(interactionCtxs.map((ctx) => ctx.replyTarget)).toEqual([
+      { scope: 'group', targetId: 'g9', eventId: 'INTERACTION_CREATE:i1' },
+      { scope: 'c2c', targetId: 'u9', eventId: 'INTERACTION_CREATE:i2' },
+      undefined,
+    ]);
+    expect(interactionCtxs[0]?.event).toMatchObject({ id: 'i1' });
+
+    await vi.waitFor(() => expect(onRawEvent).toHaveBeenCalledTimes(2));
+    expect(onRawEvent.mock.calls.map((call) => (call[0] as { eventId: string }).eventId))
+      .toEqual(['FRIEND_ADD:u1', '']);
+
+    bot.stop();
+    await vi.waitFor(() => expect(run.status).toBe('resolved'));
+  });
+});
+
+describe('QQBot passive replies by event', () => {
+  function createBot() {
+    const bot = new QQBot({ appId: 'app', appSecret: 'secret' });
+    vi.spyOn(bot.tokenManager, 'getAccessToken').mockResolvedValue('test-token');
+    vi.spyOn(bot.apiClient, 'request').mockResolvedValue({ id: 'sent' });
+    return bot;
+  }
+
+  function sentBodies(bot: QQBot): Record<string, unknown>[] {
+    return vi.mocked(bot.apiClient.request).mock.calls.map((call) => call[3] as Record<string, unknown>);
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    msgSeqMock.resolveReplyMsgSeq.mockClear();
+  });
+
+  it('treats a target with only eventId as a passive reply, not a proactive push', async () => {
+    const bot = createBot();
+    const sendProactive = vi.spyOn(bot.messageApi, 'sendProactiveMessage');
+
+    await bot.sendText({ scope: 'c2c', targetId: 'u1', eventId: 'INTERACTION_CREATE:e1' }, 'hi');
+
+    expect(sendProactive).not.toHaveBeenCalled();
+    const bodies = sentBodies(bot);
+    expect(bodies[0]).toMatchObject({ event_id: 'INTERACTION_CREATE:e1' });
+    expect(typeof bodies[0]?.msg_seq).toBe('number');
+    expect(bodies[0]).not.toHaveProperty('msg_id');
+    expect(msgSeqMock.resolveReplyMsgSeq).toHaveBeenCalledWith(undefined, 'INTERACTION_CREATE:e1');
+  });
+
+  it('advances msg_seq across replies bound to the same event', async () => {
+    const bot = createBot();
+    const target = { scope: 'c2c' as const, targetId: 'u1', eventId: 'INTERACTION_CREATE:e1' };
+
+    await bot.sendText(target, 'one');
+    await bot.sendText(target, 'two');
+    await bot.send({ target, content: 'three' });
+    await bot.send({ target, content: 'four', msgType: 2, markdown: { content: 'four' } });
+
+    const seqs = sentBodies(bot).map((body) => body.msg_seq as number);
+    expect(seqs.every((seq, i) => i === 0 || seq > seqs[i - 1])).toBe(true);
+    expect(sentBodies(bot).every((body) => body.event_id === 'INTERACTION_CREATE:e1')).toBe(true);
+  });
+
+  it('leaves proactive pushes without event_id and without a msg_seq lookup', async () => {
+    const bot = createBot();
+
+    await bot.sendText({ scope: 'c2c', targetId: 'u1' }, 'hi');
+
+    expect(sentBodies(bot)[0]).not.toHaveProperty('event_id');
+    expect(msgSeqMock.resolveReplyMsgSeq).not.toHaveBeenCalled();
+  });
+
+  it('drops event_id when the target also carries msgId', async () => {
+    const bot = createBot();
+    const target = { scope: 'c2c' as const, targetId: 'u1', msgId: 'm1', eventId: 'INTERACTION_CREATE:e1' };
+
+    await bot.sendText(target, 'via sendMessage');
+    await bot.send({ target, content: 'via sendRaw' });
+    await bot.sendChannelMessage('ch1', 'via channel', { msgId: 'm1', eventId: 'e1' });
+
+    for (const body of sentBodies(bot)) {
+      expect(body.msg_id).toBe('m1');
+      expect(body).not.toHaveProperty('event_id');
+    }
   });
 });

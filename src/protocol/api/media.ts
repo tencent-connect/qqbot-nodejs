@@ -13,7 +13,7 @@ import {
 } from "../types.js";
 import { ApiClient } from "./api-client.js";
 import { UPLOAD_RETRY_POLICY, withRetry } from "./retry.js";
-import { getNextMsgSeq, mediaUploadPath, messagePath } from "./routes.js";
+import { mediaUploadPath, messagePath, resolveReplyIds, resolveReplyMsgSeq } from "./routes.js";
 import { TokenManager } from "./token.js";
 import { MAX_UPLOAD_SIZE } from "../utils/file-utils.js";
 import { formatFileSize } from "../utils/format.js";
@@ -170,11 +170,12 @@ export class MediaApi {
     creds: Credentials,
     opts?: {
       msgId?: string;
+      eventId?: string;
       content?: string;
     },
   ): Promise<MessageResponse> {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const msgSeq = opts?.msgId ? getNextMsgSeq(opts.msgId) : 1;
+    const msgSeq = resolveReplyMsgSeq(opts?.msgId, opts?.eventId);
     const path = messagePath(scope, targetId);
 
     return this.client.request<MessageResponse>(token, "POST", path, {
@@ -182,7 +183,7 @@ export class MediaApi {
       media: { file_info: fileInfo },
       msg_seq: msgSeq,
       ...(opts?.content ? { content: opts.content } : {}),
-      ...(opts?.msgId ? { msg_id: opts.msgId } : {}),
+      ...resolveReplyIds(opts?.msgId, opts?.eventId),
     });
   }
 }

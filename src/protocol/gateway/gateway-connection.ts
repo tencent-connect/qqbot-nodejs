@@ -17,7 +17,8 @@
  */
 
 import WebSocket from "ws";
-import type { GatewayAccount, InteractionEvent, Logger, WSPayload } from "../types.js";
+import { packetEventId, type EventPacket, type GatewayAccount, type Logger } from "../types.js";
+import type { EventTransportCallbacks } from "../transport/types.js";
 import { decodeGatewayMessageData } from "./codec.js";
 import {
   FULL_INTENTS,
@@ -28,7 +29,7 @@ import {
   RATE_LIMIT_DELAY,
 } from "./constants.js";
 import { GatewayError, GatewayErrorCode } from "./errors.js";
-import { dispatchEvent, type InboundMessage } from "./event-dispatcher.js";
+import { dispatchEvent } from "./event-dispatcher.js";
 import { ReconnectState, type ReconnectPolicy } from "./reconnect.js";
 
 /** Persisted session info for RESUME after reconnection. */
@@ -53,7 +54,8 @@ export interface GatewayDisconnect {
   willReconnect: boolean;
 }
 
-export interface GatewayConnectionOptions {
+export interface GatewayConnectionOptions
+  extends Pick<EventTransportCallbacks, "onMessage" | "onInteraction" | "onRawEvent"> {
   account: GatewayAccount;
   abortSignal: AbortSignal;
   log?: Logger;
@@ -91,9 +93,7 @@ export interface GatewayConnectionOptions {
   /** Recoverable failures (connect errors, socket errors). Terminal failures reject `start()` instead. */
   onError?: (error: Error) => void;
   onDisconnected?: (event: GatewayDisconnect) => void;
-  onMessage: (msg: InboundMessage) => void | Promise<void>;
-  onInteraction?: (event: InteractionEvent) => void | Promise<void>;
-  onRawEvent?: (type: string, data: unknown) => void | Promise<void>;
+  // onMessage / onInteraction / onRawEvent come from EventTransportCallbacks.
 }
 
 /** Pure-protocol gateway connection. Single-use: create a new instance to restart. */
@@ -342,7 +342,7 @@ export class GatewayConnection {
     ws.on("message", (data) => {
       if (ws !== this.currentWs) return;
       try {
-        const payload = JSON.parse(decodeGatewayMessageData(data)) as WSPayload;
+        const payload = JSON.parse(decodeGatewayMessageData(data)) as EventPacket;
         this.handlePayload(ws, payload, accessToken);
       } catch (err) {
         log?.error(`[${account.accountId}] Message parse error: ${toError(err).message}`);
@@ -367,7 +367,7 @@ export class GatewayConnection {
 
   // ============ Protocol handlers ============
 
-  private handlePayload(ws: WebSocket, payload: WSPayload, accessToken: string): void {
+  private handlePayload(ws: WebSocket, payload: EventPacket, accessToken: string): void {
     const { op, d, s } = payload;
 
     if (s) {
@@ -410,9 +410,10 @@ export class GatewayConnection {
     }
   }
 
-  private handleDispatch(payload: WSPayload): void {
+  private handleDispatch(payload: EventPacket): void {
     const { log, account } = this.opts;
     const { d, t } = payload;
+    const eventId = packetEventId(payload.id);
     log?.debug?.(`[${account.accountId}] Dispatch event: t=${t} payload=${previewPayload(d)}`);
     const result = dispatchEvent(t ?? "", d, account.accountId, log);
 
@@ -431,15 +432,15 @@ export class GatewayConnection {
       // Interaction 有 handler → 调用；否则 fallback 到 rawEvent
       const { onInteraction, onRawEvent } = this.opts;
       if (onInteraction) {
-        this.notify("onInteraction", () => onInteraction(result.event));
+        this.notify("onInteraction", () => onInteraction(result.event, eventId));
       } else if (onRawEvent) {
-        this.notify("onRawEvent", () => onRawEvent(t ?? "", d));
+        this.notify("onRawEvent", () => onRawEvent(t ?? "", d, eventId));
       }
     } else if (result.action === "message") {
       this.notify("onMessage", () => this.opts.onMessage(result.msg));
     } else if (result.action === "raw") {
       const { onRawEvent } = this.opts;
-      if (onRawEvent) this.notify("onRawEvent", () => onRawEvent(result.type, result.data));
+      if (onRawEvent) this.notify("onRawEvent", () => onRawEvent(result.type, result.data, eventId));
     }
   }
 

@@ -80,6 +80,7 @@ export {
 export { GatewayError, GatewayErrorCode } from "./gateway/errors.js";
 export {
   dispatchEvent,
+  interactionEventId,
   type DispatchResult,
   type InboundAuthor,
   type InboundMessage,

@@ -173,7 +173,7 @@ bot.on("resumed", () => console.log("reconnected"));
 bot.on("disconnected", ({ code, willReconnect }) => console.log("closed", code, willReconnect));
 bot.on("error", (err) => console.error(err)); // recoverable failures; never ends start()
 bot.on("message", (ctx, msg) => { /* C2C / Group / Guild / DM */ });
-bot.on("interaction", (ctx, event) => { /* button click etc. */ });
+bot.on("interaction", (ctx, event) => { /* button click; ctx.replyTarget is ready for a passive reply */ });
 ```
 
 ### 7. Lifecycle

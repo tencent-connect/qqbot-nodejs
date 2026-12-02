@@ -40,11 +40,12 @@ import {
   type GatewayDisconnect,
   type SessionPersistencePort,
 } from "./protocol/gateway/gateway-connection.js";
-import type { InboundMessage } from "./protocol/gateway/event-dispatcher.js";
+import { interactionEventId, type InboundMessage } from "./protocol/gateway/event-dispatcher.js";
 import { resolveReconnectPolicy, type ReconnectPolicy } from "./protocol/gateway/reconnect.js";
 import { WebhookTransport } from "./protocol/transport/webhook.js";
 import type { EventTransport, WebhookServerAdapter } from "./protocol/transport/types.js";
 import {
+  eventPeer,
   MediaFileType,
   type ChatScope,
   type Credentials,
@@ -78,7 +79,7 @@ export type MsgType = (typeof MsgType)[keyof typeof MsgType];
 
 /** Universal message send options — supports all QQ platform message types. */
 export interface SendMessageOptions {
-  /** Target peer. When `msgId` is present → reply; otherwise → proactive. */
+  /** Target peer. When `msgId` or `eventId` is present → reply; otherwise → proactive. */
   target: ReplyTarget;
   /** Message type (auto-detected if omitted). */
   msgType?: MsgType;
@@ -119,14 +120,25 @@ export interface ApiGateway {
   getToken(): Promise<string>;
 }
 
-/** Resolved peer for outbound messages. */
+/**
+ * Resolved peer for outbound messages. `msgId` and `eventId` are reply
+ * anchors; when both are set `msgId` wins and `eventId` is dropped.
+ */
 export interface ReplyTarget {
   /** "c2c" for private chat, "group" for group chat. */
   scope: ChatScope;
   /** User openid (c2c) or group openid (group). */
   targetId: string;
-  /** Inbound message id — used to associate the reply with the trigger. */
+  /** Inbound message id — used for replies to message events. */
   msgId?: string;
+  /** Inbound outer event id — used for passive replies to interaction events. */
+  eventId?: string;
+}
+
+/** Passive-reply target for an interaction; `undefined` for guild / channel scenes. */
+function interactionReplyTarget(event: InteractionEvent, eventId: string): ReplyTarget | undefined {
+  const peer = eventPeer(event);
+  return peer ? { ...peer, eventId } : undefined;
 }
 
 export interface QQBotOptions {
@@ -193,8 +205,15 @@ export interface QQBotOptions {
 export interface InteractionContext {
   /** The QQBot instance. */
   readonly bot: QQBot;
-  /** The interaction event. */
+  /** The interaction event. `event.id` acknowledges the interaction. */
   readonly event: InteractionEvent;
+  /**
+   * Outer packet `id`, or `INTERACTION_CREATE:{event.id}` when the packet has none.
+   * Passive replies send this as `event_id`; acknowledgement uses `event.id`.
+   */
+  readonly eventId: string;
+  /** Passive-reply target with `eventId` set; `undefined` for guild / channel scenes. */
+  readonly replyTarget?: ReplyTarget;
   /** Per-request state slot (for future middleware to share data). */
   state: Record<string, unknown>;
   /** Timestamp when the SDK received this event. */
@@ -209,6 +228,8 @@ export interface RawEventContext {
   readonly eventType: string;
   /** Raw event data from the platform. */
   readonly data: unknown;
+  /** Outer packet `id` for passive replies as `event_id`. Empty when the packet has none. */
+  readonly eventId: string;
   /** Per-request state slot (for future middleware to share data). */
   state: Record<string, unknown>;
   /** Timestamp when the SDK received this event. */
@@ -653,13 +674,11 @@ export class QQBot {
         void this.emit("disconnected", event);
       },
       onMessage: (raw) => this.handleInboundMessage(raw),
-      onInteraction: (event) => {
-        const ctx: InteractionContext = { bot: this, event, state: {}, receivedAt: Date.now() };
-        void this.emit("interaction", ctx, event);
+      onInteraction: (event, eventId) => {
+        void this.emit("interaction", this.createInteractionContext(event, eventId), event);
       },
-      onRawEvent: (type, data) => {
-        const ctx: RawEventContext = { bot: this, eventType: type, data, state: {}, receivedAt: Date.now() };
-        void this.emit("rawEvent", ctx);
+      onRawEvent: (type, data, eventId) => {
+        void this.emit("rawEvent", this.createRawEventContext(type, data, eventId));
       },
     });
 
@@ -697,9 +716,11 @@ export class QQBot {
           void this.emit("error", err);
         },
         onMessage: (raw) => this.handleInboundMessage(raw),
-        onInteraction: (event) => {
-          const ctx: InteractionContext = { bot: this, event, state: {}, receivedAt: Date.now() };
-          void this.emit("interaction", ctx, event);
+        onInteraction: (event, eventId) => {
+          void this.emit("interaction", this.createInteractionContext(event, eventId), event);
+        },
+        onRawEvent: (type, data, eventId) => {
+          void this.emit("rawEvent", this.createRawEventContext(type, data, eventId));
         },
       },
     );
@@ -720,6 +741,30 @@ export class QQBot {
   }
 
   // ============ Shared inbound message handler ============
+
+  /** Both transports go through here so the fallback lives in one place. */
+  private createInteractionContext(event: InteractionEvent, eventId: string): InteractionContext {
+    const resolvedEventId = eventId || interactionEventId(event.id);
+    return {
+      bot: this,
+      event,
+      eventId: resolvedEventId,
+      replyTarget: interactionReplyTarget(event, resolvedEventId),
+      state: {},
+      receivedAt: Date.now(),
+    };
+  }
+
+  private createRawEventContext(type: string, data: unknown, eventId: string): RawEventContext {
+    return {
+      bot: this,
+      eventType: type,
+      data,
+      eventId,
+      state: {},
+      receivedAt: Date.now(),
+    };
+  }
 
   private async handleInboundMessage(raw: InboundMessage): Promise<void> {
     const replyTarget = this.deriveReplyTarget(raw);
@@ -788,6 +833,7 @@ export class QQBot {
    */
   async send(opts: SendMessageOptions): Promise<MessageResponse> {
     const body: Record<string, unknown> = {};
+    if (opts.target.eventId) body.event_id = opts.target.eventId;
     if (opts.target.msgId) body.msg_id = opts.target.msgId;
     if (opts.msgType !== undefined) body.msg_type = opts.msgType;
     if (opts.content !== undefined) body.content = opts.content;
@@ -809,14 +855,15 @@ export class QQBot {
    *   (markdown bots automatically send as msg_type=2).
    * - `send()` is explicit mode — you control msg_type directly.
    *
-   * When `target.msgId` is present the message is treated as a reply
+   * When `target.msgId` or `target.eventId` is present the message is treated as a reply
    * (tied to the inbound message lifecycle); otherwise it is treated as
    * a proactive push.
    */
   async sendText(target: ReplyTarget, content: string): Promise<MessageResponse> {
-    if (target.msgId) {
+    if (target.msgId || target.eventId) {
       return this.messageApi.sendMessage(target.scope, target.targetId, content, this.creds, {
         msgId: target.msgId,
+        eventId: target.eventId,
       });
     }
     return this.messageApi.sendProactiveMessage(
@@ -835,6 +882,7 @@ export class QQBot {
   ): Promise<MessageResponse> {
     return this.messageApi.sendMessage(target.scope, target.targetId, content, this.creds, {
       msgId: target.msgId,
+      eventId: target.eventId,
       inlineKeyboard,
     });
   }
@@ -906,10 +954,11 @@ export class QQBot {
   async sendChannelMessage(
     channelId: string,
     content: string,
-    opts?: { msgId?: string; keyboard?: InlineKeyboard; messageReference?: string },
+    opts?: { msgId?: string; eventId?: string; keyboard?: InlineKeyboard; messageReference?: string },
   ): Promise<MessageResponse> {
     const body: Record<string, unknown> = { content };
     if (opts?.msgId) body.msg_id = opts.msgId;
+    if (opts?.eventId) body.event_id = opts.eventId;
     if (opts?.keyboard) body.keyboard = opts.keyboard;
     if (opts?.messageReference) body.message_reference = { message_id: opts.messageReference };
     return this.messageApi.sendChannelMessageRaw(channelId, this.creds, body);
@@ -926,10 +975,11 @@ export class QQBot {
   async sendDmMessage(
     guildId: string,
     content: string,
-    opts?: { msgId?: string },
+    opts?: { msgId?: string; eventId?: string },
   ): Promise<MessageResponse> {
     const body: Record<string, unknown> = { content };
     if (opts?.msgId) body.msg_id = opts.msgId;
+    if (opts?.eventId) body.event_id = opts.eventId;
     return this.messageApi.sendDmMessageRaw(guildId, this.creds, body);
   }
 
@@ -1149,6 +1199,7 @@ export class QQBot {
       this.creds,
       {
         msgId: opts.target.msgId,
+        eventId: opts.target.eventId,
         content: opts.content,
       },
     );

@@ -1,3 +1,16 @@
+# 1.1.0 (unreleased)
+
+### Features
+
+* **sdk:** interaction events expose `ctx.eventId` and a ready-to-use `ctx.replyTarget` for passive replies (`event_id`)
+* **sdk:** `ReplyTarget` gains `eventId`; a target with only `eventId` is a passive reply instead of a proactive push
+* **webhook:** raw events are delivered over webhook as well, matching WebSocket
+
+### Behavior changes
+
+* When a target carries both `msgId` and `eventId`, `msgId` wins
+* `InteractionEvent.data.type` is optional; `WSPayload` is renamed to `EventPacket` (alias kept)
+
 # 1.0.6 (2026-11-23)
 
 ### Features
