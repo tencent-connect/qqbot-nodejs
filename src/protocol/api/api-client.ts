@@ -10,7 +10,7 @@
 import { ApiError, type ApiClientConfig, type Logger } from "../types.js";
 import { formatErrorMessage } from "../utils/format.js";
 
-const DEFAULT_BASE_URL = "https://api.sgroup.qq.com";
+const DEFAULT_BASE_URL = "https://api.bot.qq.com";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const FILE_UPLOAD_TIMEOUT_MS = 120_000;
 

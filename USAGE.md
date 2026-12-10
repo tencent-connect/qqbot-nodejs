@@ -69,9 +69,11 @@ const bot = new QQBot({
 > 仓库 `examples/` 下的示例使用 `process.env` 仅是为了让 demo 一键就能跑起来，
 > 不代表生产建议；接入到自己的服务时请按你的工程规范注入凭证。
 
-> SDK 会自动使用 `appId` + `appSecret` 调用 `https://bots.qq.com/app/getAppAccessToken`
+> SDK 会自动使用 `appId` + `appSecret` 调用 `https://api.bot.qq.com/app/getAppAccessToken`
 > 获取 `access_token` 并维护其生命周期（缓存 + 提前 5 分钟刷新 + 失效自动重新拉取）。
 > 你不需要也不应自行处理 token。
+>
+> OpenAPI 与 token 默认接入域名均为 `https://api.bot.qq.com`，无需额外配置；可用 `baseUrl` / `tokenBaseUrl` 覆盖。
 
 ## 4. 快速开始
 
@@ -192,7 +194,7 @@ const bot = new QQBot({
   markdownSupport: false,         // 机器人是否拥有 markdown 权限；默认 false
   logger: console,                // 日志器；默认 no-op
   userAgent: "my-app/1.0.0",      // HTTP / WS 的 UA；默认 qqbot-nodejs/<version>
-  baseUrl: "https://api.sgroup.qq.com",  // 仅用于测试 mock
+  baseUrl: "https://api.bot.qq.com",    // OpenAPI 接入域名；默认同此值，仅用于测试 mock
 
   transport: "websocket",         // "websocket"（默认）| "webhook" | 自定义 EventTransport
   tokenPrefetch: "sync",          // "sync"（默认，启动即拉 token，失败则 start() 拒绝）| "async"

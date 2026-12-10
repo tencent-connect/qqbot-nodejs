@@ -8,7 +8,7 @@
 import type { Logger } from "../types.js";
 import { formatErrorMessage } from "../utils/format.js";
 
-const DEFAULT_TOKEN_BASE_URL = "https://bots.qq.com";
+const DEFAULT_TOKEN_BASE_URL = "https://api.bot.qq.com";
 const TOKEN_PATH = "/app/getAppAccessToken";
 const DEFAULT_TOKEN_TIMEOUT_MS = 10_000;
 const FIVE_MINUTES_MS = 5 * 60 * 1000;

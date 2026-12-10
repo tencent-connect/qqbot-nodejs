@@ -154,9 +154,9 @@ export interface QQBotOptions {
   logger?: Logger;
   /** User-Agent header. Defaults to `qqbot-nodejs/<version>`. */
   userAgent?: string;
-  /** Override the QQ Open Platform API base URL (mostly for tests). */
+  /** Override the QQ Open Platform API base URL. Defaults to `https://api.bot.qq.com` (mostly for tests). */
   baseUrl?: string;
-  /** Override the token endpoint base URL. Defaults to `https://bots.qq.com`. */
+  /** Override the token endpoint base URL. Defaults to `https://api.bot.qq.com`. */
   tokenBaseUrl?: string;
   /** Optional session persistence (e.g. file-backed). */
   sessionPersistence?: SessionPersistencePort;

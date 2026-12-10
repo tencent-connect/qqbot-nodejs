@@ -1,3 +1,10 @@
+# 未发布
+
+### 行为变更
+
+* **api:** OpenAPI 与 token 的默认接入域名改为 `https://api.bot.qq.com`，可用 `baseUrl` / `tokenBaseUrl` 覆盖
+* **gateway:** WebSocket 地址仍以 `GET /gateway` 的返回为准
+
 # 1.1.0 (2026-12-02)
 
 ### 新特性

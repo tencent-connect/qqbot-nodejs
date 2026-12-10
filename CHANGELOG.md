@@ -1,3 +1,10 @@
+# Unreleased
+
+### Behavior changes
+
+* **api:** the default base URL for OpenAPI and token requests is now `https://api.bot.qq.com`; override with `baseUrl` / `tokenBaseUrl`
+* **gateway:** the WebSocket address still comes from `GET /gateway`
+
 # 1.1.0 (2026-12-02)
 
 ### Features
