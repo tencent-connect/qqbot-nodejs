@@ -42,6 +42,26 @@ export function streamMessagePath(openid: string): string {
   return `/v2/users/${openid}/stream_messages`;
 }
 
+/** Collection path of inline markdown image materials (`GET /v2/media-images`). */
+export function mediaImagesPath(): string {
+  return "/v2/media-images";
+}
+
+/** Step 1 of inline markdown image upload (`POST /v2/media-images/prepare`). */
+export function mediaImagePreparePath(): string {
+  return "/v2/media-images/prepare";
+}
+
+/** Step 3 of inline markdown image upload (`POST /v2/media-images/complete`). */
+export function mediaImageCompletePath(): string {
+  return "/v2/media-images/complete";
+}
+
+/** Delete one inline markdown image material (`DELETE /v2/media-images/{id}/delete`). */
+export function mediaImageDeletePath(imageId: string): string {
+  return `/v2/media-images/${encodeURIComponent(imageId)}/delete`;
+}
+
 export function gatewayPath(): string {
   return "/gateway";
 }

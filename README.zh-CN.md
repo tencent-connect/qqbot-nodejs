@@ -65,9 +65,11 @@ await bot.start();
 | [webhook](./examples/webhook/) | Webhook（HTTP 回调）传输模式 |
 | [send-plain-100](./examples/send-plain-100/) | 普通文本发送对照实验 |
 | [send-streaming-100](./examples/send-streaming-100/) | 流式消息发送对照实验 |
+| [send-markdown-image](./examples/send-markdown-image/) | Markdown 内联图片素材上传与发送 |
 
 > 示例从 `process.env` 读取 `QQBOT_APP_ID` / `QQBOT_APP_SECRET` **仅为演示方便**。
 > SDK 自身从不读取环境变量，凭证一律通过 `new QQBot({ appId, appSecret })` 注入。
+> `send-*-100` 与 `send-markdown-image` 示例可选用 `QQBOT_TARGET_OPENID` 限定触发用户，不设置时任意用户均可触发。
 
 ## 主要能力
 

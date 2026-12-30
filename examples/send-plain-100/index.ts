@@ -8,8 +8,6 @@
 
 import { QQBot, type QQBotInboundMessage } from "../../src/index.js";
 
-const TARGET_OPENID = process.env.QQBOT_TARGET_OPENID ?? "E3D7DA87EE3F90D3B689A91B62E9D1CA";
-
 const PAYLOAD =
   "这是一条由 @tencent-connect/qqbot-nodejs SDK 发送的 100 字普通文本演示消息。" +
   "对照前一次 stream_messages 的渲染失败，本次走 v2 messages 普通通道，验证机器人协议链路是否正常。";
@@ -22,6 +20,8 @@ if (!appId || !appSecret) {
   console.error("❌ 缺少 QQBOT_APP_ID / QQBOT_APP_SECRET 环境变量");
   process.exit(1);
 }
+
+const TARGET_OPENID = process.env.QQBOT_TARGET_OPENID?.trim();
 
 const logger = {
   info: (msg: string) => console.error(`[INFO]  ${msg}`),
@@ -49,10 +49,10 @@ async function reply(msg: QQBotInboundMessage): Promise<void> {
 }
 
 bot.on("ready", () =>
-  console.error(`\n🟢 Bot online. 等待 ${TARGET_OPENID} 发送任意触发消息...`),
+  console.error(`\n🟢 Bot online. 等待 ${TARGET_OPENID ?? "任意用户"} 发送任意触发消息...`),
 );
 bot.on("message", async (ctx, msg) => {
-  if (delivered || msg.senderId !== TARGET_OPENID) {
+  if (delivered || (TARGET_OPENID && msg.senderId !== TARGET_OPENID)) {
     return;
   }
   delivered = true;
@@ -63,7 +63,7 @@ bot.on("error", (err) => console.error(`🔴 ${err.message}`));
 process.on("SIGINT", () => ac.abort());
 process.on("SIGTERM", () => ac.abort());
 
-console.error(`🚀 准备就绪 (appId=${appId})。请用 ${TARGET_OPENID} 私聊机器人发任意一句话触发。`);
+console.error(`🚀 准备就绪 (appId=${appId})。请用 ${TARGET_OPENID ?? "任意账号"} 私聊机器人发任意一句话触发。`);
 
 try {
   await bot.start(ac.signal);

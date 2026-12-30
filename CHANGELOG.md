@@ -1,5 +1,10 @@
 # Unreleased
 
+### Features
+
+* **media:** markdown inline image materials — `uploadMarkdownImage` / `listMarkdownImages` / `deleteMarkdownImage` (plus `send-markdown-image` example)
+* **api:** `ApiClient` request options accept `signal` for cancellation
+
 ### Behavior changes
 
 * **api:** the default base URL for OpenAPI and token requests is now `https://api.bot.qq.com`; override with `baseUrl` / `tokenBaseUrl`

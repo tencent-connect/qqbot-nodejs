@@ -486,6 +486,33 @@ SDK 内置了 LRU + TTL 上传缓存：相同字节内容（按 MD5 hash）+ 相
 
 可以通过 `uploadCache` 选项替换为自定义实现（共享缓存或持久化）。
 
+### 10.8 Markdown 内联图片素材
+
+`/files` 返回的 `file_info` 只能作为独立媒体消息（`msg_type: 7`）发送，不能嵌在 `msg_type: 2`
+的 markdown 正文里。要发送内联图片，先调用 `uploadMarkdownImage` 上传为机器人级素材，得到
+`qqbot-media://...` URI：
+
+```ts
+const material = await bot.uploadMarkdownImage({
+  buffer: pngBuffer, // 或 fileData（base64 / data URL）、localPath
+  fileName: "chart.png",
+});
+
+const markdown =
+  `图表如下：\n\n![图表 #${material.width ?? 0}px #${material.height ?? 0}px](${material.url})`;
+await bot.sendMarkdown(target, markdown);
+```
+
+`uploadMarkdownImage` 会自动识别 PNG / JPEG / GIF / WebP、解析宽高、计算 md5/sha1，并完成
+`prepare → presigned PUT → complete` 三步上传；未提供 `fileName` 时默认生成 `img_<sha1>.png`，
+提供时扩展名需与检测出的 `content_type` 一致（无扩展名会自动补齐）。
+
+素材按机器人维度计数（平台配额 100 张），可通过 `listMarkdownImages({ cursor })` /
+`deleteMarkdownImage(imageId)` 分页查询与释放配额，便于在调用方实现缓存与配额回收。
+
+完整示例见 `examples/send-markdown-image/`（可选设置 `QQBOT_TARGET_OPENID` 限定触发用户，不设置则任意用户都可触发；
+支持 `/send`、`/upload`、`/list`、`/delete [image_id]`、`/help` 指令，其他任意文本等同 `/send`）。
+
 ## 11. C2C 流式消息（`stream_messages`）
 
 QQ 开放平台只对 **C2C（私聊）** 开放 `stream_messages`，可用于把 LLM 的逐 token 输出
@@ -529,7 +556,7 @@ const stream = bot.openStream({
 ### 11.4 配套示例
 
 `examples/send-streaming-100/index.ts`：等用户先发一条触发消息，然后机器人以 ≈2 字/秒
-推送 100 字内容，验证整条 `stream_messages` 链路。
+推送 100 字内容，验证整条 `stream_messages` 链路（可选设置 `QQBOT_TARGET_OPENID` 限定触发用户）。
 
 ## 12. 交互事件（按钮）
 
@@ -842,7 +869,7 @@ src/
 
 ## 18. 内置示例
 
-仓库 `examples/` 下提供 5 个可直接运行的示例：
+仓库 `examples/` 下提供 6 个可直接运行的示例：
 
 | 路径 | 说明 |
 | :--- | :--- |
@@ -851,6 +878,7 @@ src/
 | `examples/webhook/` | Webhook（HTTP 回调）传输模式 |
 | `examples/send-plain-100/` | 等触发后向指定用户发一条 100 字普通文本，验证 `messages` 通道 |
 | `examples/send-streaming-100/` | 等触发后以 ≈2 字/秒流式推送 100 字，验证 `stream_messages` 通道 |
+| `examples/send-markdown-image/` | 等触发后上传 markdown 内联图片素材并发送 `msg_type: 2` 图文消息，演示上传/列表/删除 |
 
 > 示例代码用 `process.env.QQBOT_APP_ID` / `process.env.QQBOT_APP_SECRET` 读取凭证
 > **仅是为了 demo 一键就能跑**，让你不用先写一份配置文件。
@@ -872,7 +900,7 @@ pnpm playground
 | :--- | :--- |
 | `QQBOT_DEBUG=1` | 打印 debug 日志（HTTP body / token 流转等） |
 | `QQBOT_MARKDOWN=1` | 在示例中启用 `markdownSupport` |
-| `QQBOT_TARGET_OPENID` | `send-*-100` 示例里只接收来自该用户的触发消息 |
+| `QQBOT_TARGET_OPENID` | `send-*-100` 与 `send-markdown-image` 示例可选；设置后只接收来自该 openid 用户的触发消息，不设置则任意用户可触发 |
 
 ---
 
