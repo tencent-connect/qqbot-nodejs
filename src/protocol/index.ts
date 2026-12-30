@@ -24,6 +24,11 @@ export {
   type UploadCacheAdapter,
 } from "./api/media.js";
 export {
+  MediaImageApi,
+  detectMarkdownImageMime,
+  type MediaImageApiConfig,
+} from "./api/media-images.js";
+export {
   ChunkedMediaApi,
   type ChunkedMediaApiConfig,
   type ChunkedMediaSource,
@@ -47,6 +52,10 @@ export {
   dmMessagePath,
   gatewayPath,
   interactionPath,
+  mediaImageCompletePath,
+  mediaImageDeletePath,
+  mediaImagePreparePath,
+  mediaImagesPath,
   mediaUploadPath,
   messagePath,
   streamMessagePath,

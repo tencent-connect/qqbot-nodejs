@@ -32,6 +32,7 @@ import {
 } from "./middleware/types.js";
 import { ApiClient } from "./protocol/api/api-client.js";
 import { ChunkedMediaApi } from "./protocol/api/media-chunked.js";
+import { MediaImageApi } from "./protocol/api/media-images.js";
 import { MediaApi } from "./protocol/api/media.js";
 import { MessageApi } from "./protocol/api/messages.js";
 import { TokenManager } from "./protocol/api/token.js";
@@ -52,8 +53,12 @@ import {
   type GatewayAccount,
   type InlineKeyboard,
   type InteractionEvent,
+  type ListMarkdownImagesOptions,
   type Logger,
+  type MediaImageListResponse,
   type MessageResponse,
+  type UploadMarkdownImageOptions,
+  type UploadMarkdownImageResponse,
   type UploadMediaResponse,
 } from "./protocol/types.js";
 import { LARGE_FILE_THRESHOLD, sanitizeFileName } from "./protocol/utils/file-utils.js";
@@ -313,6 +318,7 @@ export class QQBot {
   readonly messageApi: MessageApi;
   readonly mediaApi: MediaApi;
   readonly chunkedMediaApi: ChunkedMediaApi;
+  readonly mediaImageApi: MediaImageApi;
 
   private readonly opts: QQBotOptions;
   private readonly logger: Logger;
@@ -414,6 +420,9 @@ export class QQBot {
       logger: this.logger,
       uploadCache: cacheAdapter,
       sanitizeFileName,
+    });
+    this.mediaImageApi = new MediaImageApi(this.apiClient, this.tokenManager, {
+      logger: this.logger,
     });
   }
 
@@ -1099,6 +1108,32 @@ export class QQBot {
       logger: this.logger,
     };
     return new StreamSession(this.messageApi, sessionOptions);
+  }
+
+  // ============ Markdown inline images ============
+
+  /**
+   * Upload an inline markdown image material (`/v2/media-images`).
+   *
+   * Returns a bot-scoped `qqbot-media://...` URI that can be embedded in a
+   * `msg_type: 2` markdown body via `![#Wpx #Hpx](url)`.
+   */
+  async uploadMarkdownImage(
+    opts: UploadMarkdownImageOptions,
+  ): Promise<UploadMarkdownImageResponse> {
+    return this.mediaImageApi.upload(this.creds, opts);
+  }
+
+  /** List markdown image materials owned by this bot (cursor pagination). */
+  async listMarkdownImages(
+    opts: ListMarkdownImagesOptions = {},
+  ): Promise<MediaImageListResponse> {
+    return this.mediaImageApi.list(this.creds, opts);
+  }
+
+  /** Delete one markdown image material owned by this bot. */
+  async deleteMarkdownImage(imageId: string, signal?: AbortSignal): Promise<void> {
+    await this.mediaImageApi.delete(imageId, this.creds, signal);
   }
 
   // ============ Media ============

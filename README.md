@@ -68,10 +68,14 @@ See the complete examples under [examples/](./examples/):
 | [webhook](./examples/webhook/) | Webhook (HTTP callback) transport |
 | [send-plain-100](./examples/send-plain-100/) | Plain-text send baseline |
 | [send-streaming-100](./examples/send-streaming-100/) | Streaming-message send baseline |
+| [send-markdown-image](./examples/send-markdown-image/) | Markdown inline image material upload + send |
 
 > Examples read `QQBOT_APP_ID` / `QQBOT_APP_SECRET` from `process.env` **only
 > for demo convenience**. The SDK itself never reads environment variables —
 > credentials are always injected via `new QQBot({ appId, appSecret })`.
+> The `send-*-100` and `send-markdown-image` examples accept an optional
+> `QQBOT_TARGET_OPENID` to limit which user may trigger the send (any user
+> can trigger when unset).
 
 ## Features
 

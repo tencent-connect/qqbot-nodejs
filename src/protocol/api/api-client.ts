@@ -18,6 +18,8 @@ export interface RequestOptions {
   timeoutMs?: number;
   redactBodyKeys?: string[];
   uploadRequest?: boolean;
+  /** Optional caller cancellation signal; aborted requests throw an `ApiError` with status 0. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -64,6 +66,15 @@ export class ApiClient {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const externalSignal = options?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
 
     const fetchInit: RequestInit = { method, headers, signal: controller.signal };
     if (body) {
@@ -85,8 +96,11 @@ export class ApiClient {
     try {
       res = await fetch(url, fetchInit);
     } catch (err) {
-      clearTimeout(timeoutId);
       if (err instanceof Error && err.name === "AbortError") {
+        if (externalSignal?.aborted) {
+          this.logger?.error?.(`[qqbot:api] <<< Aborted [${path}]`);
+          throw new ApiError(`Request aborted [${path}]`, 0, path);
+        }
         this.logger?.error?.(`[qqbot:api] <<< Timeout after ${timeout}ms`);
         throw new ApiError(`Request timeout [${path}]: exceeded ${timeout}ms`, 0, path);
       }
@@ -94,6 +108,7 @@ export class ApiClient {
       throw new ApiError(`Network error [${path}]: ${formatErrorMessage(err)}`, 0, path);
     } finally {
       clearTimeout(timeoutId);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
 
     const traceId = res.headers.get("x-tps-trace-id") ?? "";

@@ -98,6 +98,111 @@ export interface UploadMediaResponse {
   [key: string]: unknown;
 }
 
+// ============ Markdown Image Material Types ============
+
+/** Image MIME types accepted by `/v2/media-images`. */
+export type MarkdownImageMimeType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+
+/** Maximum markdown image material size accepted by the platform (10 MiB). */
+export const MARKDOWN_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Default markdown image material lifetime when the platform omits `ttl` (90 days). */
+export const MARKDOWN_IMAGE_DEFAULT_TTL_SEC = 7_776_000;
+
+/** Body of `POST /v2/media-images/prepare` (step 1 of inline markdown image upload). */
+export interface MediaImagePrepareRequest {
+  file_name: string;
+  file_size: number;
+  content_type: MarkdownImageMimeType;
+  md5: string;
+  sha1: string;
+}
+
+/** Answer of `POST /v2/media-images/prepare`. */
+export interface MediaImagePrepareResponse {
+  upload_id: string;
+  presigned_url: string;
+  expires_in?: number;
+  /** Platform-added fields not declared here. */
+  [key: string]: unknown;
+}
+
+/** Body of `POST /v2/media-images/complete` (step 3 of inline markdown image upload). */
+export interface MediaImageCompleteRequest {
+  upload_id: string;
+  /** Upload ETag (file MD5, 32 hex chars); server compares it with the COS object ETag. */
+  md5: string;
+}
+
+/** Answer of `POST /v2/media-images/complete`; `url` is a `qqbot-media://` URI. */
+export interface MediaImageCompleteResponse {
+  image_id?: string;
+  url: string;
+  ttl?: number;
+  preview_url?: string;
+  /** Platform-added fields not declared here. */
+  [key: string]: unknown;
+}
+
+/** One markdown image material returned by `GET /v2/media-images`. */
+export interface MediaImageItem {
+  image_id: string;
+  /** `qqbot-media://` markdown reference. */
+  url?: string;
+  file_name?: string;
+  /** Temporary preview URL (short-lived, do not persist). */
+  preview_url?: string;
+  /** Upload time (Unix seconds). */
+  created_at?: number;
+  /** Expiry time (Unix seconds); extended when the image is referenced. */
+  expires_at?: number;
+  /** Platform-added fields not declared here. */
+  [key: string]: unknown;
+}
+
+/** Normalized answer of `GET /v2/media-images`. */
+export interface MediaImageListResponse {
+  images: MediaImageItem[];
+  /** Cursor of the next page; empty string means end of list. */
+  next_cursor: string;
+  total: number;
+}
+
+/** Options of a markdown image list request. */
+export interface ListMarkdownImagesOptions {
+  /** Cursor returned by the previous page. */
+  cursor?: string;
+  signal?: AbortSignal;
+}
+
+/** Input of a markdown inline image upload; pass exactly one of `buffer` / `fileData` / `localPath`. */
+export interface UploadMarkdownImageOptions {
+  /** Raw PNG / JPEG / GIF / WebP bytes. */
+  buffer?: Buffer;
+  /** Base64 payload or `data:image/...;base64,...` URL. */
+  fileData?: string;
+  /** Local image file path. */
+  localPath?: string;
+  /** File name reported to the platform; extension must match the detected content type. */
+  fileName?: string;
+  signal?: AbortSignal;
+}
+
+/** Result of {@link QQBot.uploadMarkdownImage}. */
+export interface UploadMarkdownImageResponse {
+  image_id: string;
+  /** `qqbot-media://image/v1/...` URI rendered inside `msg_type: 2` markdown. */
+  url: string;
+  ttl: number;
+  preview_url?: string;
+  width?: number;
+  height?: number;
+  content_type: MarkdownImageMimeType;
+  file_name: string;
+  /** Platform-added fields not declared here. */
+  [key: string]: unknown;
+}
+
 /** Structured metadata recorded for outbound messages. */
 export interface OutboundMeta {
   text?: string;

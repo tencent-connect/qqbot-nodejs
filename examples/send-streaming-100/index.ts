@@ -8,7 +8,6 @@
 
 import { QQBot, type QQBotInboundMessage } from "../../src/index.js";
 
-const TARGET_OPENID = process.env.QQBOT_TARGET_OPENID ?? "E3D7DA87EE3F90D3B689A91B62E9D1CA";
 const CHARS_PER_SECOND = 2;
 
 const PAYLOAD =
@@ -23,6 +22,8 @@ if (!appId || !appSecret) {
   console.error("❌ 缺少 QQBOT_APP_ID / QQBOT_APP_SECRET 环境变量");
   process.exit(1);
 }
+
+const TARGET_OPENID = process.env.QQBOT_TARGET_OPENID?.trim();
 
 const logger = {
   info: (msg: string) => console.error(`[INFO]  ${msg}`),
@@ -71,14 +72,14 @@ async function streamReply(msg: QQBotInboundMessage): Promise<void> {
 }
 
 bot.on("ready", () => {
-  console.error(`\n🟢 Bot online. 等待 ${TARGET_OPENID} 发送任意触发消息...`);
+  console.error(`\n🟢 Bot online. 等待 ${TARGET_OPENID ?? "任意用户"} 发送任意触发消息...`);
 });
 
 bot.on("message", async (ctx, msg) => {
   if (delivered) {
     return;
   }
-  if (msg.senderId !== TARGET_OPENID) {
+  if (TARGET_OPENID && msg.senderId !== TARGET_OPENID) {
     console.error(`(忽略非目标用户的消息：${msg.senderId})`);
     return;
   }
@@ -91,7 +92,7 @@ bot.on("error", (err) => console.error(`🔴 ${err.message}`));
 process.on("SIGINT", () => ac.abort());
 process.on("SIGTERM", () => ac.abort());
 
-console.error(`🚀 准备就绪 (appId=${appId})。请用账号 ${TARGET_OPENID} 私聊机器人发任意一句话触发流式发送。`);
+console.error(`🚀 准备就绪 (appId=${appId})。请用账号 ${TARGET_OPENID ?? "任意"} 私聊机器人发任意一句话触发流式发送。`);
 
 try {
   await bot.start(ac.signal);
