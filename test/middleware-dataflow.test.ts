@@ -77,6 +77,38 @@ describe("messageFilter", () => {
     expect(ctx2.stopReason).toBe("deduplication");
   });
 
+  it.each([5_001, 3_600_000])("starts a new window for the same ID after %i ms", async (delay) => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const mw = messageFilter();
+      const send = () => runMiddlewareChain([mw], makeCtx(makeMessage()));
+      expect(await send()).toBe(true);
+      vi.advanceTimersByTime(delay);
+      expect(await send()).toBe(true);
+      expect(await send()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not extend the window when dropping a duplicate", async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const mw = messageFilter({ dedup: { windowMs: 100, maxSize: 2 } });
+      const send = (messageId: string) => runMiddlewareChain([mw], makeCtx(makeMessage({ messageId })));
+      expect(await send("a")).toBe(true);
+      vi.advanceTimersByTime(100);
+      expect(await send("a")).toBe(false);
+      expect(await send("b")).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(await send("a")).toBe(true);
+      expect(await send("c")).toBe(true); // b is now the oldest entry
+      expect(await send("a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("passes different messageIds", async () => {
     const mw = messageFilter();
     await runMiddlewareChain([mw], makeCtx(makeMessage({ messageId: "a" })));

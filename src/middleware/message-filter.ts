@@ -68,11 +68,14 @@ export function messageFilter(options: MessageFilterOptions = {}): Middleware {
     if (seen && dedupOpts) {
       const id = ctx.message.messageId;
       const now = Date.now();
-      if (seen.has(id)) {
+      const seenAt = seen.get(id);
+      if (seenAt !== undefined && now - seenAt <= dedupOpts.windowMs) {
         ctx.log.debug?.(`[message-filter] dropping duplicate messageId=${id}`);
         ctx.stop("deduplication");
         return;
       }
+      // Reinsert expired IDs at the end so eviction still removes the oldest first.
+      if (seenAt !== undefined) seen.delete(id);
       seen.set(id, now);
       evict(now);
     }
