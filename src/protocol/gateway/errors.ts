@@ -30,3 +30,9 @@ export class GatewayError extends Error {
     this.closeCode = closeCode;
   }
 }
+
+/** Structural guard for {@link GatewayError}; safe across duplicated SDK modules. */
+export function isGatewayError(error: unknown): error is GatewayError {
+  if (!(error instanceof Error) || error.name !== "GatewayError") return false;
+  return typeof (error as Partial<GatewayError>).code === "string";
+}

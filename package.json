@@ -13,8 +13,17 @@
     "./protocol": {
       "types": "./dist/protocol/index.d.ts",
       "import": "./dist/protocol/index.js"
+    },
+    "./middleware": {
+      "types": "./dist/middleware/index.d.ts",
+      "import": "./dist/middleware/index.js"
+    },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "import": "./dist/storage/index.js"
     }
   },
+  "sideEffects": false,
   "files": [
     "dist",
     "src",
@@ -27,7 +36,9 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.types.json && tsc -p tsconfig.examples.json",
+    "typecheck:types": "tsc -p tsconfig.types.json",
+    "typecheck:examples": "tsc -p tsconfig.examples.json",
     "lint": "eslint .",
     "commitlint": "commitlint",
     "test": "vitest run",
@@ -37,7 +48,8 @@
     "ci:prepare-test-pkg": "node scripts/prepare-test-pkg.js",
     "prepack": "npm run build",
     "playground": "tsx examples/playground/index.ts",
-    "example:webhook": "tsx examples/webhook/index.ts"
+    "example:webhook": "tsx examples/webhook/index.ts",
+    "example:verify": "tsx examples/sdk-verify/index.ts"
   },
   "dependencies": {
     "ws": "^8.21.0"

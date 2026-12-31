@@ -32,7 +32,6 @@
  */
 
 export { QQBot } from "./QQBot.js";
-export { MsgType } from "./QQBot.js";
 export type {
   ConnectionState,
   QQBotOptions,
@@ -136,7 +135,12 @@ export type {
 // places for common cases.
 export {
   ApiError,
+  isAbortError,
+  isApiError,
+  isTimeoutError,
+  type ApiErrorReason,
   MediaFileType,
+  MsgType,
   StreamContentType,
   StreamInputMode,
   StreamInputState,
@@ -145,26 +149,46 @@ export {
   type GatewayAccount,
   type InlineKeyboard,
   type InteractionEvent,
+  type Keyboard,
+  type KeyboardButton,
+  type KeyboardRow,
+  type KeyboardTemplate,
   type ListMarkdownImagesOptions,
   type Logger,
   type MarkdownImageMimeType,
+  type MessageCard,
+  type OperationOptions,
+  type SuggestPrompt,
   type MediaImageCompleteRequest,
   type MediaImageCompleteResponse,
   type MediaImageItem,
   type MediaImageListResponse,
   type MediaImagePrepareRequest,
   type MediaImagePrepareResponse,
+  type MessageRequest,
   type MessageResponse,
   type OutboundMeta,
+  type StreamMessageRequest,
   type UploadMarkdownImageOptions,
   type UploadMarkdownImageResponse,
   type UploadMediaResponse,
 } from "./protocol/types.js";
 
+export {
+  PLATFORM_ERROR_CODES,
+  describePlatformError,
+  isPlatformErrorCode,
+  isRateLimitError,
+  isRetryableError,
+  type PlatformErrorCategory,
+  type PlatformErrorInfo,
+  type PlatformErrorRetry,
+} from "./protocol/api/platform-errors.js";
+
 export type { InboundMessage } from "./protocol/gateway/event-dispatcher.js";
 
 // Gateway lifecycle: `start()` rejects with GatewayError; `disconnected` carries GatewayDisconnect.
-export { GatewayError, GatewayErrorCode } from "./protocol/gateway/errors.js";
+export { GatewayError, GatewayErrorCode, isGatewayError } from "./protocol/gateway/errors.js";
 export type { GatewayDisconnect } from "./protocol/gateway/gateway-connection.js";
 export type { ReconnectPolicy } from "./protocol/gateway/reconnect.js";
 

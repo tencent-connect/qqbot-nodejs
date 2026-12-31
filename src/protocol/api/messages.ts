@@ -8,6 +8,7 @@ import type {
   InlineKeyboard,
   Logger,
   MessageResponse,
+  OperationOptions,
   OutboundMeta,
   StreamMessageRequest,
 } from "../types.js";
@@ -73,9 +74,9 @@ export class MessageApi {
       eventId?: string;
       messageReference?: string;
       inlineKeyboard?: InlineKeyboard;
-    },
+    } & OperationOptions,
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, opts);
     const msgSeq = resolveReplyMsgSeq(opts?.msgId, opts?.eventId);
     const body = this.buildMessageBody(
       content,
@@ -86,7 +87,7 @@ export class MessageApi {
       opts?.inlineKeyboard,
     );
     const path = messagePath(scope, targetId);
-    return this.sendAndNotify(creds.appId, token, "POST", path, body, { text: content });
+    return this.sendAndNotify(creds.appId, token, "POST", path, body, { text: content }, opts);
   }
 
   async sendProactiveMessage(
@@ -94,14 +95,15 @@ export class MessageApi {
     targetId: string,
     content: string,
     creds: Credentials,
+    options?: OperationOptions,
   ): Promise<MessageResponse> {
     if (!content?.trim()) {
       throw new Error("Proactive message content must not be empty");
     }
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const body = this.buildProactiveBody(content);
     const path = messagePath(scope, targetId);
-    return this.sendAndNotify(creds.appId, token, "POST", path, body, { text: content });
+    return this.sendAndNotify(creds.appId, token, "POST", path, body, { text: content }, options);
   }
 
   async sendChannelMessage(opts: {
@@ -109,12 +111,12 @@ export class MessageApi {
     content: string;
     creds: Credentials;
     msgId?: string;
-  }): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
+  } & OperationOptions): Promise<MessageResponse> {
+    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret, opts);
     return this.client.request<MessageResponse>(token, "POST", channelMessagePath(opts.channelId), {
       content: opts.content,
       ...(opts.msgId ? { msg_id: opts.msgId } : {}),
-    });
+    }, { signal: opts.signal, timeoutMs: opts.timeoutMs });
   }
 
   async sendDmMessage(opts: {
@@ -122,12 +124,12 @@ export class MessageApi {
     content: string;
     creds: Credentials;
     msgId?: string;
-  }): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
+  } & OperationOptions): Promise<MessageResponse> {
+    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret, opts);
     return this.client.request<MessageResponse>(token, "POST", dmMessagePath(opts.guildId), {
       content: opts.content,
       ...(opts.msgId ? { msg_id: opts.msgId } : {}),
-    });
+    }, { signal: opts.signal, timeoutMs: opts.timeoutMs });
   }
 
   /** Send a typing indicator to a C2C user. */
@@ -136,9 +138,9 @@ export class MessageApi {
     creds: Credentials;
     msgId?: string;
     inputSecond?: number;
-  }): Promise<{ refIdx?: string }> {
+  } & OperationOptions): Promise<{ refIdx?: string }> {
     const inputSecond = opts.inputSecond ?? 60;
-    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret, opts);
     const msgSeq = resolveReplyMsgSeq(opts.msgId, undefined);
     const response = await this.client.request<{ ext_info?: { ref_idx?: string } }>(
       token,
@@ -150,6 +152,7 @@ export class MessageApi {
         msg_seq: msgSeq,
         ...(opts.msgId ? { msg_id: opts.msgId } : {}),
       },
+      { signal: opts.signal, timeoutMs: opts.timeoutMs },
     );
     return { refIdx: response.ext_info?.ref_idx };
   }
@@ -159,17 +162,21 @@ export class MessageApi {
     creds: Credentials,
     code = 0,
     data?: Record<string, unknown>,
+    options?: OperationOptions,
   ): Promise<void> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const body: Record<string, unknown> = { code };
     if (data) body.data = data;
-    await this.client.request(token, "PUT", interactionPath(interactionId), body);
+    await this.client.request(token, "PUT", interactionPath(interactionId), body, {
+      ...options,
+      responseType: "none",
+    });
   }
 
   /** Get the WebSocket gateway URL for the bot. */
-  async getGatewayUrl(creds: Credentials): Promise<string> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const data = await this.client.request<{ url: string }>(token, "GET", gatewayPath());
+  async getGatewayUrl(creds: Credentials, options?: OperationOptions): Promise<string> {
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
+    const data = await this.client.request<{ url: string }>(token, "GET", gatewayPath(), undefined, options);
     return data.url;
   }
 
@@ -181,23 +188,29 @@ export class MessageApi {
     creds: Credentials,
     openid: string,
     req: StreamMessageRequest,
+    options: OperationOptions = {},
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const path = streamMessagePath(openid);
     const body: Record<string, unknown> = {
       input_mode: req.input_mode,
       input_state: req.input_state,
       content_type: req.content_type,
       content_raw: req.content_raw,
-      event_id: req.event_id,
       msg_id: req.msg_id,
       msg_seq: req.msg_seq,
       index: req.index,
     };
+    if (req.event_id) {
+      body.event_id = req.event_id;
+    }
     if (req.stream_msg_id) {
       body.stream_msg_id = req.stream_msg_id;
     }
-    return this.client.request<MessageResponse>(token, "POST", path, body);
+    return this.client.request<MessageResponse>(token, "POST", path, body, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
   }
 
   /**
@@ -206,7 +219,7 @@ export class MessageApi {
    * This is the "escape hatch" for any message type not covered by the
    * higher-level helpers. Fields like `msg_type`, `markdown`, `ark`, `embed`,
    * `keyboard`, `media`, `message_reference`, `is_wakeup` etc. are passed through
-   * as-is to `/v2/users/{openid}/messages` or `/v2/groups/{group_openid}/messages`.
+   * as-is to `/v2/users/{targetId}/messages` or `/v2/groups/{group_openid}/messages`.
    *
    * Auto-injects `msg_seq` if not provided.
    */
@@ -215,9 +228,8 @@ export class MessageApi {
     targetId: string,
     creds: Credentials,
     body: Record<string, unknown>,
+    options?: OperationOptions,
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path = messagePath(scope, targetId);
     const payload = this.normalizeReplyIds(body);
 
     // Auto-inject msg_seq if missing
@@ -229,22 +241,40 @@ export class MessageApi {
       if (payload.markdown) payload.msg_type = 2;
       else if (payload.ark) payload.msg_type = 3;
       else if (payload.embed) payload.msg_type = 4;
+      else if (payload.input_notify) payload.msg_type = 6;
       else if (payload.media) payload.msg_type = 7;
+      else if (payload.card) payload.msg_type = 8;
       else payload.msg_type = 0;
     }
 
-    // Remove undefined values
-    const cleaned = Object.fromEntries(
-      Object.entries(payload).filter(([, v]) => v !== undefined),
-    );
+    return this.sendRawBody(scope, targetId, creds, payload, options);
+  }
 
+  /**
+   * Send an exact wire body without any auto-injection or reply-field rewriting.
+   *
+   * Only `undefined` values are dropped before JSON serialization; `msg_seq`,
+   * `msg_type`, `msg_id` and `event_id` are sent exactly as provided.
+   */
+  async sendRawBody(
+    scope: ChatScope,
+    targetId: string,
+    creds: Credentials,
+    body: Record<string, unknown>,
+    options?: OperationOptions,
+  ): Promise<MessageResponse> {
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
+    const cleaned = Object.fromEntries(
+      Object.entries(body).filter(([, v]) => v !== undefined),
+    );
     return this.sendAndNotify(
       creds.appId,
       token,
       "POST",
-      path,
+      messagePath(scope, targetId),
       cleaned,
       { text: (cleaned.content as string) ?? (cleaned.markdown as { content?: string } | undefined)?.content },
+      options,
     );
   }
 
@@ -256,13 +286,14 @@ export class MessageApi {
     channelId: string,
     creds: Credentials,
     body: Record<string, unknown>,
+    options?: OperationOptions,
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const cleaned = Object.fromEntries(
       Object.entries(this.normalizeReplyIds(body)).filter(([, v]) => v !== undefined),
     );
     return this.client.request<MessageResponse>(
-      token, "POST", channelMessagePath(channelId), cleaned,
+      token, "POST", channelMessagePath(channelId), cleaned, options,
     );
   }
 
@@ -273,13 +304,14 @@ export class MessageApi {
     guildId: string,
     creds: Credentials,
     body: Record<string, unknown>,
+    options?: OperationOptions,
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const cleaned = Object.fromEntries(
       Object.entries(this.normalizeReplyIds(body)).filter(([, v]) => v !== undefined),
     );
     return this.client.request<MessageResponse>(
-      token, "POST", dmMessagePath(guildId), cleaned,
+      token, "POST", dmMessagePath(guildId), cleaned, options,
     );
   }
 
@@ -291,10 +323,14 @@ export class MessageApi {
     targetId: string,
     messageId: string,
     creds: Credentials,
+    options?: OperationOptions,
   ): Promise<void> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path = `${messagePath(scope, targetId)}/${messageId}`;
-    await this.client.request(token, "DELETE", path);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
+    const path = `${messagePath(scope, targetId)}/${encodeURIComponent(messageId)}`;
+    await this.client.request(token, "DELETE", path, undefined, {
+      ...options,
+      responseType: "none",
+    });
   }
 
   private async sendAndNotify(
@@ -304,8 +340,9 @@ export class MessageApi {
     path: string,
     body: unknown,
     meta: OutboundMeta,
+    options?: OperationOptions,
   ): Promise<MessageResponse> {
-    const result = await this.client.request<MessageResponse>(accessToken, method, path, body);
+    const result = await this.client.request<MessageResponse>(accessToken, method, path, body, options);
     if (result.ext_info?.ref_idx && this.messageSentHook) {
       try {
         this.messageSentHook(result.ext_info.ref_idx, meta);

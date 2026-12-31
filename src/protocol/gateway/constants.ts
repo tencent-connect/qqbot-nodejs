@@ -5,7 +5,7 @@
  */
 
 /** QQ Bot WebSocket intents grouped by permission level. */
-const INTENTS = {
+export const INTENTS = {
   GUILDS: 1 << 0,
   GUILD_MEMBERS: 1 << 1,
   PUBLIC_GUILD_MESSAGES: 1 << 30,

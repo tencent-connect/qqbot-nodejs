@@ -18,6 +18,10 @@
  */
 export class ApiError extends Error {
   override readonly name = "ApiError";
+  /** Suggested wait time from Retry-After or a platform response. */
+  public readonly retryAfterMs?: number;
+  /** Platform trace id from `x-tps-trace-id`, when available. */
+  public readonly traceId?: string;
 
   constructor(
     message: string,
@@ -29,9 +33,39 @@ export class ApiError extends Error {
     public readonly bizCode?: number,
     /** Original error message from the response body. */
     public readonly bizMessage?: string,
+    /** Failure category when no platform response was received. */
+    public readonly reason?: ApiErrorReason,
+    options?: { cause?: unknown; retryAfterMs?: number; traceId?: string },
   ) {
-    super(message);
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    if (options?.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+    if (options?.traceId !== undefined) this.traceId = options.traceId;
   }
+}
+
+/** Why an HTTP request failed before a platform response was available. */
+export type ApiErrorReason = "aborted" | "timeout" | "network";
+
+/**
+ * Structural guard for {@link ApiError}.
+ *
+ * Checks the error shape instead of `instanceof` so it keeps working when the
+ * SDK is loaded from multiple module copies.
+ */
+export function isApiError(error: unknown): error is ApiError {
+  if (!(error instanceof Error) || error.name !== "ApiError") return false;
+  const candidate = error as Partial<ApiError>;
+  return typeof candidate.httpStatus === "number" && typeof candidate.path === "string";
+}
+
+/** Whether the request was aborted by the caller's `AbortSignal`. */
+export function isAbortError(error: unknown): error is ApiError & { reason: "aborted" } {
+  return isApiError(error) && error.reason === "aborted";
+}
+
+/** Whether the request exceeded its configured timeout. */
+export function isTimeoutError(error: unknown): error is ApiError & { reason: "timeout" } {
+  return isApiError(error) && error.reason === "timeout";
 }
 
 // ============ Logger ============
@@ -62,6 +96,100 @@ export type ChatScope = "c2c" | "group";
 export interface Credentials {
   appId: string;
   clientSecret: string;
+}
+
+/** Cancellation and timeout controls accepted by network-facing SDK operations. */
+export interface OperationOptions {
+  /** Abort the underlying HTTP request when this signal is aborted. */
+  signal?: AbortSignal;
+  /** Timeout for each underlying HTTP request, not the whole operation. Defaults to the client's timeout. */
+  timeoutMs?: number;
+}
+
+// ============ Message Types ============
+
+/** QQ Open Platform message type codes (msg_type). */
+export const MsgType = {
+  /** Plain text. */
+  TEXT: 0,
+  /** Markdown. */
+  MARKDOWN: 2,
+  /** Ark template message. */
+  ARK: 3,
+  /** Embed message. */
+  EMBED: 4,
+  /** Typing indicator (`input_notify`). */
+  INPUT_NOTIFY: 6,
+  /** Rich media (image/video/voice/file). */
+  MEDIA: 7,
+  /** Image-text card (`card`). */
+  CARD: 8,
+} as const;
+export type MsgType = (typeof MsgType)[keyof typeof MsgType];
+
+/** `card` payload of `msg_type: 8`. */
+export interface MessageCard {
+  /** Card type, e.g. `tuwen`. */
+  type?: string;
+  /** Card content; for `tuwen` it carries `title`, `description`, `url` and `pic_url`. */
+  content?: Record<string, unknown>;
+}
+
+/** One item of `suggest_prompt`. */
+export interface SuggestPrompt {
+  /** Suggestion text; sent as the user's next message when tapped. */
+  text?: string;
+}
+
+/** Keyboard referenced by platform template id (short form). */
+export interface KeyboardTemplate {
+  id: string;
+  content?: never;
+}
+
+/** Custom keyboard rows (long form). */
+export interface InlineKeyboard {
+  content: {
+    rows: KeyboardRow[];
+  };
+  id?: string;
+}
+
+/** Keyboard payload accepted by the message API: template id or custom rows. */
+export type Keyboard = InlineKeyboard | KeyboardTemplate;
+
+/**
+ * Raw wire message body for `POST /v2/{users|groups}/{id}/messages`.
+ *
+ * Unlike the high-level `SendMessageOptions`, this mirrors the snake_case
+ * platform request body. Fields such as `msg_seq`, `keyboard` and
+ * `message_reference` are passed through unchanged by the low-level send API.
+ */
+export interface MessageRequest {
+  msg_type?: MsgType;
+  content?: string;
+  markdown?: {
+    content?: string;
+    /** Deprecated platform Markdown template id. */
+    template_id?: number;
+    /** Deprecated custom template id. */
+    custom_template_id?: string;
+    params?: Array<{ key: string; values: string[] }>;
+    /** Fail the send when an inline image cannot be transferred. */
+    force_verify_image_resource?: boolean;
+  };
+  keyboard?: Keyboard;
+  media?: { file_info?: string };
+  message_reference?: { message_id: string; ignore_get_message_error?: boolean };
+  msg_id?: string;
+  msg_seq?: number;
+  event_id?: string;
+  is_wakeup?: boolean;
+  card?: MessageCard;
+  input_notify?: { input_type?: number; input_second?: number };
+  suggest_prompt?: SuggestPrompt[];
+  /** Platform-added fields not declared here. */
+  [key: string]: unknown;
 }
 
 // ============ Message Response ============
@@ -169,14 +297,13 @@ export interface MediaImageListResponse {
 }
 
 /** Options of a markdown image list request. */
-export interface ListMarkdownImagesOptions {
+export interface ListMarkdownImagesOptions extends OperationOptions {
   /** Cursor returned by the previous page. */
   cursor?: string;
-  signal?: AbortSignal;
 }
 
 /** Input of a markdown inline image upload; pass exactly one of `buffer` / `fileData` / `localPath`. */
-export interface UploadMarkdownImageOptions {
+export interface UploadMarkdownImageOptions extends OperationOptions {
   /** Raw PNG / JPEG / GIF / WebP bytes. */
   buffer?: Buffer;
   /** Base64 payload or `data:image/...;base64,...` URL. */
@@ -185,7 +312,6 @@ export interface UploadMarkdownImageOptions {
   localPath?: string;
   /** File name reported to the platform; extension must match the detected content type. */
   fileName?: string;
-  signal?: AbortSignal;
 }
 
 /** Result of {@link QQBot.uploadMarkdownImage}. */
@@ -238,6 +364,12 @@ export interface UploadPrepareResponse {
   parts: UploadPart[];
   concurrency?: number;
   retry_timeout?: number;
+  /** Server-side upload behaviour settings (preferred over top-level fields). */
+  upload_config?: {
+    concurrency?: number;
+    retry_timeout?: number;
+    retry_delay?: number;
+  };
   /** Platform-added fields not declared here. */
   [key: string]: unknown;
 }
@@ -271,7 +403,8 @@ export interface StreamMessageRequest {
   input_state: StreamInputState;
   content_type: StreamContentType;
   content_raw: string;
-  event_id: string;
+  /** Outer interaction event id; optional when the stream replies to a message. */
+  event_id?: string;
   msg_id: string;
   stream_msg_id?: string;
   msg_seq: number;
@@ -280,26 +413,38 @@ export interface StreamMessageRequest {
 
 // ============ Inline Keyboard ============
 
+/** One button of the platform's raw inline keyboard wire format. */
 export interface KeyboardButton {
-  id: string;
-  render_data: {
-    label: string;
-    visited_label: string;
-    style: number;
+  /** Optional for link/input buttons; callback buttons normally carry one. */
+  id?: string;
+  render_data?: {
+    label?: string;
+    visited_label?: string;
+    style?: number;
   };
-  action: {
-    type: number;
-    permission: { type: number };
-    data: string;
+  action?: {
+    /** 0 open link, 1 callback, 2 insert input text. */
+    type?: number;
+    permission?: { type?: number; specify_user_ids?: string[]; specify_role_ids?: string[] };
+    data?: string;
     click_limit?: number;
+    enter?: boolean;
+    reply?: boolean;
+    anchor?: number;
+    unsupport_tips?: string;
+    /** Secondary confirmation shown before the action runs. */
+    modal?: {
+      content?: string;
+      confirm_text?: string;
+      cancel_text?: string;
+    };
   };
   group_id?: string;
 }
 
-export interface InlineKeyboard {
-  content: {
-    rows: Array<{ buttons: KeyboardButton[] }>;
-  };
+/** One keyboard row (`content.rows[]`). */
+export interface KeyboardRow {
+  buttons: KeyboardButton[];
 }
 
 // ============ Interaction Event ============

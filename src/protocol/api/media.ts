@@ -9,10 +9,11 @@ import {
   type Credentials,
   type Logger,
   type MessageResponse,
+  type OperationOptions,
   type UploadMediaResponse,
 } from "../types.js";
 import { ApiClient } from "./api-client.js";
-import { UPLOAD_RETRY_POLICY, withRetry } from "./retry.js";
+import { INTERNAL_UPLOAD_RETRY_POLICY, NO_RETRY_POLICY, withRetry } from "./retry.js";
 import { mediaUploadPath, messagePath, resolveReplyIds, resolveReplyMsgSeq } from "./routes.js";
 import { TokenManager } from "./token.js";
 import { MAX_UPLOAD_SIZE } from "../utils/file-utils.js";
@@ -79,7 +80,7 @@ export class MediaApi {
       localPath?: string;
       srvSendMsg?: boolean;
       fileName?: string;
-    },
+    } & OperationOptions,
   ): Promise<UploadMediaResponse> {
     const sources = [opts.url, opts.fileData, opts.buffer, opts.localPath].filter(
       (v) => v !== undefined,
@@ -109,7 +110,7 @@ export class MediaApi {
       );
     }
 
-    if (fileData && this.cache) {
+    if (fileData && this.cache && !opts.srvSendMsg) {
       const hash = this.cache.computeHash(fileData);
       const cached = this.cache.get(hash, scope, targetId, fileType);
       if (cached) {
@@ -130,7 +131,7 @@ export class MediaApi {
       body.file_name = this.sanitize(opts.fileName);
     }
 
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, opts);
     const path = mediaUploadPath(scope, targetId);
 
     const result = await withRetry(
@@ -138,10 +139,13 @@ export class MediaApi {
         this.client.request<UploadMediaResponse>(token, "POST", path, body, {
           redactBodyKeys: ["file_data"],
           uploadRequest: true,
+          signal: opts.signal,
+          timeoutMs: opts.timeoutMs,
         }),
-      UPLOAD_RETRY_POLICY,
+      opts.srvSendMsg ? NO_RETRY_POLICY : INTERNAL_UPLOAD_RETRY_POLICY,
       undefined,
       this.logger,
+      opts.signal,
     );
 
     if (fileData && result.file_info && result.ttl > 0 && this.cache) {
@@ -172,9 +176,9 @@ export class MediaApi {
       msgId?: string;
       eventId?: string;
       content?: string;
-    },
+    } & OperationOptions,
   ): Promise<MessageResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, opts);
     const msgSeq = resolveReplyMsgSeq(opts?.msgId, opts?.eventId);
     const path = messagePath(scope, targetId);
 
@@ -184,6 +188,6 @@ export class MediaApi {
       msg_seq: msgSeq,
       ...(opts?.content ? { content: opts.content } : {}),
       ...resolveReplyIds(opts?.msgId, opts?.eventId),
-    });
+    }, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
   }
 }

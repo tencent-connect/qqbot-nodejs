@@ -17,7 +17,8 @@
  */
 
 import WebSocket from "ws";
-import { packetEventId, type EventPacket, type GatewayAccount, type Logger } from "../types.js";
+import { packetEventId, type EventPacket, type GatewayAccount, type Logger, type OperationOptions } from "../types.js";
+import { isRateLimitError } from "../api/platform-errors.js";
 import type { EventTransportCallbacks } from "../transport/types.js";
 import { decodeGatewayMessageData } from "./codec.js";
 import {
@@ -64,11 +65,11 @@ export interface GatewayConnectionOptions
   userAgent?: string | (() => string);
 
   /** Resolve a fresh access_token for IDENTIFY / RESUME. */
-  getAccessToken: () => Promise<string>;
+  getAccessToken: (options?: OperationOptions) => Promise<string>;
   /** Force-clear any cached token (called when 4004 invalid token). */
   clearTokenCache?: () => void;
   /** Request the WebSocket gateway URL from the QQ Open Platform. */
-  getGatewayUrl: (accessToken: string) => Promise<string>;
+  getGatewayUrl: (accessToken: string, options?: OperationOptions) => Promise<string>;
 
   /** Optional: persist session id + last seq across process restarts. */
   session?: SessionPersistencePort;
@@ -301,10 +302,11 @@ export class GatewayConnection {
         this.shouldRefreshToken = false;
       }
 
-      const accessToken = await this.opts.getAccessToken();
+      const requestOptions = { signal: this.opts.abortSignal };
+      const accessToken = await this.opts.getAccessToken(requestOptions);
       if (this.isAborted) return;
       log?.info(`[${account.accountId}] ✅ Access token obtained`);
-      const gatewayUrl = await this.opts.getGatewayUrl(accessToken);
+      const gatewayUrl = await this.opts.getGatewayUrl(accessToken, requestOptions);
       if (this.isAborted) return;
       log?.info(`[${account.accountId}] Connecting to ${gatewayUrl}`);
 
@@ -315,7 +317,7 @@ export class GatewayConnection {
       const error = toError(err);
       log?.error(`[${account.accountId}] Connection failed: ${error.message}`);
       const terminal = this.planReconnect(
-        isRateLimitError(error.message) ? RATE_LIMIT_DELAY : undefined,
+        isRateLimitError(error) ? RATE_LIMIT_DELAY : undefined,
         { cause: error },
       );
       const { onError } = this.opts;
@@ -581,10 +583,6 @@ function readHeartbeatInterval(d: unknown): number | null {
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as PromiseLike<unknown> | null)?.then === "function";
-}
-
-function isRateLimitError(message: string): boolean {
-  return message.includes("Too many requests") || message.includes("100001");
 }
 
 /**

@@ -66,6 +66,7 @@ await bot.start();
 | [send-plain-100](./examples/send-plain-100/) | 普通文本发送对照实验 |
 | [send-streaming-100](./examples/send-streaming-100/) | 流式消息发送对照实验 |
 | [send-markdown-image](./examples/send-markdown-image/) | Markdown 内联图片素材上传与发送 |
+| [sdk-verify](./examples/sdk-verify/) | 真实平台 SDK 全能力验证（消息 / 流式 / 媒体 / 按钮 / 重试 / 脱敏） |
 
 > 示例从 `process.env` 读取 `QQBOT_APP_ID` / `QQBOT_APP_SECRET` **仅为演示方便**。
 > SDK 自身从不读取环境变量，凭证一律通过 `new QQBot({ appId, appSecret })` 注入。
@@ -135,7 +136,8 @@ await bot.sendText(target, "hello");
 ### 4. 文件 / 图片 / 语音
 
 `sendImage` / `sendVoice` / `sendVideo` / `sendFile` 是 `sendMedia` 的便捷封装。
-当源文件 ≥ 5MB 时自动走分块上传。
+`localPath` / `buffer` 来源 ≥ 5MB 时自动走分块上传；`url` / `fileData` 仍走单次上传。
+超过软限制的图片 / 视频 / 语音会自动降级为 `FILE`（图片 20MB、视频 30MB、语音 20MB、文件 200MB）。
 
 ```ts
 await bot.sendImage(target, { localPath: "/tmp/cat.jpg" });
@@ -210,6 +212,58 @@ import {
 } from "@tencent-connect/qqbot-nodejs/protocol";
 ```
 
+### 9. API 分层、命名与取消
+
+SDK 提供两层稳定接口：
+
+- **高层便捷方法**：`send()`、`sendText()`、`sendMarkdown()`、`sendMedia()` / `sendImage()`、`openStream()`。
+- **底层精确原语**：`sendRawMessage(target, body)` 和 `sendStreamMessage(openid, request)` 原样发送请求体，不注入 `msg_seq`，也不推断 `msg_type`。
+
+`ReplyTarget.targetId` 是会话对端 id 的统一名称；C2C 专属的流式 / 输入中接口使用 `openid`，与平台字段保持一致。
+`MessageApi.sendRaw()` 是旧的便捷方法，仍会自动补 `msg_seq` / `msg_type`；需要精确请求体时请使用 `sendRawBody()`。
+
+大多数网络方法接受可选的取消控制：
+
+```ts
+await bot.sendText(target, "hello", { signal, timeoutMs: 5000 });
+await bot.sendRawMessage(target, body, { signal, timeoutMs: 5000 });
+await bot.sendStreamMessage(openid, request, { signal, timeoutMs: 5000 });
+await bot.uploadMedia({ target, fileType: MediaFileType.IMAGE, url, signal });
+```
+
+`timeoutMs` 作用于每一次底层 HTTP 请求，而不是整个多步操作。需要整段操作超时时，请由调用方组合 signal。
+
+结构化错误可以不依赖跨模块副本的 `instanceof`：
+
+```ts
+import {
+  isAbortError,
+  isApiError,
+  isGatewayError,
+  isRateLimitError,
+  isTimeoutError,
+} from "@tencent-connect/qqbot-nodejs";
+
+try {
+  await bot.sendText(target, "hello");
+} catch (error) {
+  if (isAbortError(error)) return;                 // 调用方取消
+  if (isTimeoutError(error)) console.error("请求超时");
+  if (isRateLimitError(error)) console.error("限流", error.retryAfterMs);
+  if (isApiError(error)) {
+    console.error(error.httpStatus, error.bizCode, error.reason, error.traceId);
+  }
+  if (isGatewayError(error)) console.error(error.code, error.closeCode);
+}
+```
+
+可选框架能力通过子路径导出：
+
+```ts
+import { mentionGate, slashCommand } from "@tencent-connect/qqbot-nodejs/middleware";
+import { FileKVStore, kvSessionPersistence } from "@tencent-connect/qqbot-nodejs/storage";
+```
+
 ## 文档
 
 - **[USAGE.md](./USAGE.md)** — 完整使用指南。
@@ -256,7 +310,10 @@ src/
     │   ├── api-client.ts         HTTP 客户端
     │   ├── token.ts              access_token 管理
     │   ├── messages.ts           消息发送
+    │   ├── http-transport.ts     executeOnce + Fetch/NodeHttps transport
+    │   ├── platform-errors.ts    平台错误码注册表 + helper
     │   ├── media.ts              小文件上传
+    │   ├── media-images.ts       Markdown 内联图片上传
     │   ├── media-chunked.ts      大文件分块上传
     │   ├── retry.ts              重试引擎
     │   └── routes.ts             路由模板

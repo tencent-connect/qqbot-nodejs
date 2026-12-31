@@ -69,6 +69,7 @@ See the complete examples under [examples/](./examples/):
 | [send-plain-100](./examples/send-plain-100/) | Plain-text send baseline |
 | [send-streaming-100](./examples/send-streaming-100/) | Streaming-message send baseline |
 | [send-markdown-image](./examples/send-markdown-image/) | Markdown inline image material upload + send |
+| [sdk-verify](./examples/sdk-verify/) | Real-platform SDK capability verification (messaging / streaming / media / buttons / resilience) |
 
 > Examples read `QQBOT_APP_ID` / `QQBOT_APP_SECRET` from `process.env` **only
 > for demo convenience**. The SDK itself never reads environment variables —
@@ -142,7 +143,10 @@ await bot.sendText(target, "hello");
 ### 4. Files / images / voice
 
 `sendImage` / `sendVoice` / `sendVideo` / `sendFile` are convenience wrappers
-over `sendMedia`. Sources ≥ 5 MB switch to chunked upload automatically.
+over `sendMedia`. `localPath` / `buffer` sources ≥ 5 MB switch to chunked upload
+automatically; `url` / `fileData` keep using the single-request upload path.
+Oversized image / video / voice is uploaded as `FILE` (QQ soft limits: image 20 MB,
+video 30 MB, voice 20 MB, file 200 MB).
 
 ```ts
 await bot.sendImage(target, { localPath: "/tmp/cat.jpg" });
@@ -219,6 +223,66 @@ import {
 } from "@tencent-connect/qqbot-nodejs/protocol";
 ```
 
+### 9. API layers, naming and cancellation
+
+The SDK exposes two stable layers:
+
+- **High-level convenience**: `send()`, `sendText()`, `sendMarkdown()`,
+  `sendMedia()` / `sendImage()`, `openStream()`.
+- **Low-level exact primitives**: `sendRawMessage(target, body)` and
+  `sendStreamMessage(openid, request)` send the wire body verbatim; they do
+  not inject `msg_seq` or infer `msg_type`.
+
+`ReplyTarget.targetId` is the canonical name for a chat peer id. C2C-only
+stream/typing primitives use `openid`, matching the platform field name.
+`MessageApi.sendRaw()` is the legacy convenience helper and still auto-fills
+`msg_seq` / `msg_type`; prefer `sendRawBody()` for exact wire bodies.
+
+Most network-facing methods accept optional cancellation controls:
+
+```ts
+await bot.sendText(target, "hello", { signal, timeoutMs: 5000 });
+await bot.sendRawMessage(target, body, { signal, timeoutMs: 5000 });
+await bot.sendStreamMessage(openid, request, { signal, timeoutMs: 5000 });
+await bot.uploadMedia({ target, fileType: MediaFileType.IMAGE, url, signal });
+```
+
+`timeoutMs` applies to each underlying HTTP request, not to a multi-step
+operation as a whole. For a whole-operation deadline, combine the caller's
+signal with `AbortSignal.timeout()`.
+
+Structured errors can be narrowed without relying on `instanceof` across
+duplicate module copies:
+
+```ts
+import {
+  isAbortError,
+  isApiError,
+  isGatewayError,
+  isRateLimitError,
+  isTimeoutError,
+} from "@tencent-connect/qqbot-nodejs";
+
+try {
+  await bot.sendText(target, "hello");
+} catch (error) {
+  if (isAbortError(error)) return;               // caller cancelled
+  if (isTimeoutError(error)) console.error("request timed out");
+  if (isRateLimitError(error)) console.error("rate limited", error.retryAfterMs);
+  if (isApiError(error)) {
+    console.error(error.httpStatus, error.bizCode, error.reason, error.retryAfterMs, error.traceId);
+  }
+  if (isGatewayError(error)) console.error(error.code, error.closeCode);
+}
+```
+
+Optional framework capabilities are available from subpath exports:
+
+```ts
+import { mentionGate, slashCommand } from "@tencent-connect/qqbot-nodejs/middleware";
+import { FileKVStore, kvSessionPersistence } from "@tencent-connect/qqbot-nodejs/storage";
+```
+
 ## Documentation
 
 - **[USAGE.md](./USAGE.md)** — complete usage guide (currently in Chinese;
@@ -264,10 +328,13 @@ src/
 │   └── slash-command.ts          Command framework
 └── protocol/               ← Protocol layer
     ├── api/
+    │   ├── http-transport.ts     executeOnce + Fetch/NodeHttps transports
     │   ├── api-client.ts         HTTP client
+    │   ├── platform-errors.ts    Platform error-code registry + helpers
     │   ├── token.ts              access_token management
     │   ├── messages.ts           Message sending
     │   ├── media.ts              Small-file upload
+    │   ├── media-images.ts       Markdown inline image upload
     │   ├── media-chunked.ts      Chunked large-file upload
     │   ├── retry.ts              Retry engine
     │   └── routes.ts             Route templates
