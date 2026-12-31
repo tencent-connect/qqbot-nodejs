@@ -48,42 +48,36 @@ import type { EventTransport, WebhookServerAdapter } from "./protocol/transport/
 import {
   eventPeer,
   MediaFileType,
+  MsgType,
   type ChatScope,
   type Credentials,
   type GatewayAccount,
   type InlineKeyboard,
+  type KeyboardTemplate,
   type InteractionEvent,
   type ListMarkdownImagesOptions,
   type Logger,
   type MediaImageListResponse,
+  type MessageRequest,
   type MessageResponse,
+  type OperationOptions,
+  type SuggestPrompt,
+  type MessageCard,
+  type StreamMessageRequest,
   type UploadMarkdownImageOptions,
   type UploadMarkdownImageResponse,
   type UploadMediaResponse,
 } from "./protocol/types.js";
-import { LARGE_FILE_THRESHOLD, sanitizeFileName } from "./protocol/utils/file-utils.js";
+import { LARGE_FILE_THRESHOLD, getFileTypeName, getMaxUploadSize, sanitizeFileName } from "./protocol/utils/file-utils.js";
 import { UploadCache } from "./protocol/utils/upload-cache.js";
 import { StreamSession, type StreamSessionOptions } from "./streaming.js";
 
 // ============ Public types ============
 
-/** QQ Open Platform message type codes (msg_type). */
-export const MsgType = {
-  /** Plain text. */
-  TEXT: 0,
-  /** Markdown. */
-  MARKDOWN: 2,
-  /** Ark template message. */
-  ARK: 3,
-  /** Embed message. */
-  EMBED: 4,
-  /** Rich media (image/video/voice/file). */
-  MEDIA: 7,
-} as const;
-export type MsgType = (typeof MsgType)[keyof typeof MsgType];
+export { MsgType } from "./protocol/types.js";
 
 /** Universal message send options — supports all QQ platform message types. */
-export interface SendMessageOptions {
+export interface SendMessageOptions extends OperationOptions {
   /** Target peer. When `msgId` or `eventId` is present → reply; otherwise → proactive. */
   target: ReplyTarget;
   /** Message type (auto-detected if omitted). */
@@ -99,9 +93,13 @@ export interface SendMessageOptions {
   /** Rich media reference (msg_type=7, from uploadMedia response). */
   media?: { file_info: string };
   /** Inline keyboard (buttons). */
-  keyboard?: InlineKeyboard;
+  keyboard?: InlineKeyboard | KeyboardTemplate;
   /** Message reference (quote/reply). */
   messageReference?: { message_id: string };
+  /** Image-text card (`msg_type: 8`). */
+  card?: MessageCard;
+  /** Auto-suggestions attached to a text or markdown message. */
+  suggestPrompt?: SuggestPrompt[];
   /** Pass-through extra fields (for new platform features not yet typed). */
   extra?: Record<string, unknown>;
 }
@@ -112,15 +110,15 @@ export interface ApiGateway {
    * Authenticated GET request.
    * @param query — values are auto-stringified (numbers accepted).
    */
-  get<T = unknown>(path: string, query?: Record<string, string | number | boolean>): Promise<T>;
+  get<T = unknown>(path: string, query?: Record<string, string | number | boolean>, options?: OperationOptions): Promise<T>;
   /** Authenticated POST request. */
-  post<T = unknown>(path: string, body?: unknown): Promise<T>;
+  post<T = unknown>(path: string, body?: unknown, options?: OperationOptions): Promise<T>;
   /** Authenticated PUT request. */
-  put<T = unknown>(path: string, body?: unknown): Promise<T>;
+  put<T = unknown>(path: string, body?: unknown, options?: OperationOptions): Promise<T>;
   /** Authenticated PATCH request. */
-  patch<T = unknown>(path: string, body?: unknown): Promise<T>;
+  patch<T = unknown>(path: string, body?: unknown, options?: OperationOptions): Promise<T>;
   /** Authenticated DELETE request. */
-  delete<T = unknown>(path: string): Promise<T>;
+  delete<T = unknown>(path: string, options?: OperationOptions): Promise<T>;
   /** Get the current valid access token (for advanced/custom usage). */
   getToken(): Promise<string>;
 }
@@ -621,10 +619,16 @@ export class QQBot {
     const mode = this.opts.tokenPrefetch ?? "sync";
 
     if (mode === "sync") {
-      await this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret);
+      try {
+        await this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret, { signal });
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
     } else {
       // Fire-and-forget: fetch token in background, log errors but don't block startup.
-      this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret).catch((err) => {
+      this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret, { signal }).catch((err) => {
+        if (signal.aborted) return;
         this.logger.error?.(`[qqbot] async token prefetch failed: ${err}`);
         void this.emit("error", err instanceof Error ? err : new Error(String(err)));
       });
@@ -647,10 +651,10 @@ export class QQBot {
       intents: this.opts.intents,
       reconnect: this.opts.reconnect,
       session: this.opts.sessionPersistence,
-      getAccessToken: () =>
-        this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret),
+      getAccessToken: (options) =>
+        this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret, options),
       clearTokenCache: () => this.tokenManager.clearCache(this.creds.appId),
-      getGatewayUrl: () => this.messageApi.getGatewayUrl(this.creds),
+      getGatewayUrl: (_accessToken, options) => this.messageApi.getGatewayUrl(this.creds, options),
       onReady: (data) => {
         this.setConnectionState("connected");
         this.logger.info?.(`[qqbot] gateway READY`);
@@ -852,8 +856,47 @@ export class QQBot {
     if (opts.media) body.media = opts.media;
     if (opts.keyboard) body.keyboard = opts.keyboard;
     if (opts.messageReference) body.message_reference = opts.messageReference;
+    if (opts.card) body.card = opts.card;
+    if (opts.suggestPrompt) body.suggest_prompt = opts.suggestPrompt;
     if (opts.extra) Object.assign(body, opts.extra);
-    return this.messageApi.sendRaw(opts.target.scope, opts.target.targetId, this.creds, body);
+    return this.messageApi.sendRaw(opts.target.scope, opts.target.targetId, this.creds, body, {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+    });
+  }
+
+  /**
+   * Send an exact wire message body (`POST /v2/{users|groups}/{id}/messages`).
+   *
+   * This is the low-level primitive for callers that manage `msg_seq` and
+   * passive reply fields themselves. The body is sent verbatim: `msg_type`,
+   * `msg_seq`, `msg_id`, `event_id` and `message_reference` are not inferred,
+   * normalized or rewritten.
+   *
+   * @param target - peer scope/id; `msgId` / `eventId` on the target are not
+   *   merged into the body — pass them explicitly in `body`.
+   * @param body - raw snake_case wire request body.
+   */
+  async sendRawMessage(
+    target: Pick<ReplyTarget, "scope" | "targetId">,
+    body: MessageRequest,
+    opts: OperationOptions = {},
+  ): Promise<MessageResponse> {
+    return this.messageApi.sendRawBody(target.scope, target.targetId, this.creds, body, opts);
+  }
+
+  /**
+   * Send one C2C `stream_messages` frame exactly as provided.
+   *
+   * This is the low-level primitive behind `openStream()`; callers own
+   * throttling, `index` / `msg_seq` sequencing and error handling.
+   */
+  async sendStreamMessage(
+    openid: string,
+    request: StreamMessageRequest,
+    opts: OperationOptions = {},
+  ): Promise<MessageResponse> {
+    return this.messageApi.sendC2CStreamMessage(this.creds, openid, request, opts);
   }
 
   /**
@@ -868,11 +911,13 @@ export class QQBot {
    * (tied to the inbound message lifecycle); otherwise it is treated as
    * a proactive push.
    */
-  async sendText(target: ReplyTarget, content: string): Promise<MessageResponse> {
+  async sendText(target: ReplyTarget, content: string, opts: OperationOptions = {}): Promise<MessageResponse> {
     if (target.msgId || target.eventId) {
       return this.messageApi.sendMessage(target.scope, target.targetId, content, this.creds, {
         msgId: target.msgId,
         eventId: target.eventId,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
       });
     }
     return this.messageApi.sendProactiveMessage(
@@ -880,19 +925,28 @@ export class QQBot {
       target.targetId,
       content,
       this.creds,
+      opts,
     );
   }
 
-  /** Send a text message with an inline keyboard. */
+  /**
+   * Send a text message with an inline keyboard.
+   *
+   * Note: QQ currently renders inline keyboards only on markdown messages.
+   * Use {@link sendMarkdown} with `{ keyboard }` when the buttons must be visible.
+   */
   async sendTextWithKeyboard(
     target: ReplyTarget,
     content: string,
     inlineKeyboard: InlineKeyboard,
+    opts: OperationOptions = {},
   ): Promise<MessageResponse> {
     return this.messageApi.sendMessage(target.scope, target.targetId, content, this.creds, {
       msgId: target.msgId,
       eventId: target.eventId,
       inlineKeyboard,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
     });
   }
 
@@ -910,13 +964,15 @@ export class QQBot {
   async sendMarkdown(
     target: ReplyTarget,
     content: string,
-    opts?: { keyboard?: InlineKeyboard },
+    opts?: { keyboard?: InlineKeyboard } & OperationOptions,
   ): Promise<MessageResponse> {
     return this.send({
       target,
       msgType: MsgType.MARKDOWN,
       markdown: { content },
       keyboard: opts?.keyboard,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
     });
   }
 
@@ -929,8 +985,8 @@ export class QQBot {
    * await bot.recallMessage(target, sent.id);
    * ```
    */
-  async recallMessage(target: ReplyTarget, messageId: string): Promise<void> {
-    return this.messageApi.recallMessage(target.scope, target.targetId, messageId, this.creds);
+  async recallMessage(target: ReplyTarget, messageId: string, opts: OperationOptions = {}): Promise<void> {
+    return this.messageApi.recallMessage(target.scope, target.targetId, messageId, this.creds, opts);
   }
 
   /**
@@ -945,11 +1001,17 @@ export class QQBot {
    * await bot.sendWakeup({ scope: 'c2c', targetId: openid }, '你有新消息!');
    * ```
    */
-  async sendWakeup(target: ReplyTarget, content: string): Promise<MessageResponse> {
+  async sendWakeup(target: ReplyTarget, content: string, opts: OperationOptions = {}): Promise<MessageResponse> {
     if (target.scope !== "c2c") {
       throw new Error("sendWakeup is only supported for C2C targets");
     }
-    return this.send({ target, content, extra: { is_wakeup: true } });
+    return this.send({
+      target: { scope: "c2c", targetId: target.targetId },
+      content,
+      extra: { is_wakeup: true },
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+    });
   }
 
   /**
@@ -963,14 +1025,14 @@ export class QQBot {
   async sendChannelMessage(
     channelId: string,
     content: string,
-    opts?: { msgId?: string; eventId?: string; keyboard?: InlineKeyboard; messageReference?: string },
+    opts?: { msgId?: string; eventId?: string; keyboard?: InlineKeyboard; messageReference?: string } & OperationOptions,
   ): Promise<MessageResponse> {
     const body: Record<string, unknown> = { content };
     if (opts?.msgId) body.msg_id = opts.msgId;
     if (opts?.eventId) body.event_id = opts.eventId;
     if (opts?.keyboard) body.keyboard = opts.keyboard;
     if (opts?.messageReference) body.message_reference = { message_id: opts.messageReference };
-    return this.messageApi.sendChannelMessageRaw(channelId, this.creds, body);
+    return this.messageApi.sendChannelMessageRaw(channelId, this.creds, body, opts);
   }
 
   /**
@@ -984,16 +1046,16 @@ export class QQBot {
   async sendDmMessage(
     guildId: string,
     content: string,
-    opts?: { msgId?: string; eventId?: string },
+    opts?: { msgId?: string; eventId?: string } & OperationOptions,
   ): Promise<MessageResponse> {
     const body: Record<string, unknown> = { content };
     if (opts?.msgId) body.msg_id = opts.msgId;
     if (opts?.eventId) body.event_id = opts.eventId;
-    return this.messageApi.sendDmMessageRaw(guildId, this.creds, body);
+    return this.messageApi.sendDmMessageRaw(guildId, this.creds, body, opts);
   }
 
   /** Send a typing indicator (C2C only). */
-  async sendTyping(target: ReplyTarget, durationSec = 30): Promise<{ refIdx?: string }> {
+  async sendTyping(target: ReplyTarget, durationSec = 30, opts: OperationOptions = {}): Promise<{ refIdx?: string }> {
     if (target.scope !== "c2c") {
       throw new Error("sendTyping is only supported for C2C targets");
     }
@@ -1002,6 +1064,8 @@ export class QQBot {
       creds: this.creds,
       msgId: target.msgId,
       inputSecond: durationSec,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
     });
   }
 
@@ -1010,8 +1074,9 @@ export class QQBot {
     interactionId: string,
     code = 0,
     data?: Record<string, unknown>,
+    options?: OperationOptions,
   ): Promise<void> {
-    return this.messageApi.acknowledgeInteraction(interactionId, this.creds, code, data);
+    return this.messageApi.acknowledgeInteraction(interactionId, this.creds, code, data, options);
   }
 
   // ============ API Gateway ============
@@ -1043,16 +1108,16 @@ export class QQBot {
   get api(): ApiGateway {
     if (this._apiGateway) return this._apiGateway;
     this._apiGateway = {
-      get: <T = unknown>(path: string, query?: Record<string, string | number | boolean>) =>
-        this.apiRequest<T>("GET", path, undefined, query),
-      post: <T = unknown>(path: string, body?: unknown) =>
-        this.apiRequest<T>("POST", path, body),
-      put: <T = unknown>(path: string, body?: unknown) =>
-        this.apiRequest<T>("PUT", path, body),
-      patch: <T = unknown>(path: string, body?: unknown) =>
-        this.apiRequest<T>("PATCH", path, body),
-      delete: <T = unknown>(path: string) =>
-        this.apiRequest<T>("DELETE", path),
+      get: <T = unknown>(path: string, query?: Record<string, string | number | boolean>, options?: OperationOptions) =>
+        this.apiRequest<T>("GET", path, undefined, query, options),
+      post: <T = unknown>(path: string, body?: unknown, options?: OperationOptions) =>
+        this.apiRequest<T>("POST", path, body, undefined, options),
+      put: <T = unknown>(path: string, body?: unknown, options?: OperationOptions) =>
+        this.apiRequest<T>("PUT", path, body, undefined, options),
+      patch: <T = unknown>(path: string, body?: unknown, options?: OperationOptions) =>
+        this.apiRequest<T>("PATCH", path, body, undefined, options),
+      delete: <T = unknown>(path: string, options?: OperationOptions) =>
+        this.apiRequest<T>("DELETE", path, undefined, undefined, options),
       getToken: () =>
         this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret),
     };
@@ -1064,10 +1129,12 @@ export class QQBot {
     path: string,
     body?: unknown,
     query?: Record<string, string | number | boolean>,
+    options?: OperationOptions,
   ): Promise<T> {
     const token = await this.tokenManager.getAccessToken(
       this.creds.appId,
       this.creds.clientSecret,
+      options,
     );
     let fullPath = path;
     if (query && Object.keys(query).length > 0) {
@@ -1077,7 +1144,12 @@ export class QQBot {
       }
       fullPath = `${path}?${params.toString()}`;
     }
-    return this.apiClient.request<T>(token, method, fullPath, body ?? undefined);
+    return this.apiClient.request<T>(token, method, fullPath, body ?? undefined, {
+      ...options,
+      // bot.api.* is a generic escape hatch: QQ returns 204/205 for successful
+      // deletes and membership removals.
+      allowEmptyResponse: true,
+    });
   }
 
   // ============ Streaming ============
@@ -1092,7 +1164,7 @@ export class QQBot {
     target: ReplyTarget;
     eventId?: string;
     throttleMs?: number;
-  }): StreamSession {
+  } & OperationOptions): StreamSession {
     if (opts.target.scope !== "c2c") {
       throw new Error("Streaming is only supported for C2C targets");
     }
@@ -1106,6 +1178,8 @@ export class QQBot {
       eventId: opts.eventId,
       throttleMs: opts.throttleMs,
       logger: this.logger,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
     };
     return new StreamSession(this.messageApi, sessionOptions);
   }
@@ -1132,8 +1206,8 @@ export class QQBot {
   }
 
   /** Delete one markdown image material owned by this bot. */
-  async deleteMarkdownImage(imageId: string, signal?: AbortSignal): Promise<void> {
-    await this.mediaImageApi.delete(imageId, this.creds, signal);
+  async deleteMarkdownImage(imageId: string, options: OperationOptions = {}): Promise<void> {
+    await this.mediaImageApi.delete(imageId, this.creds, options);
   }
 
   // ============ Media ============
@@ -1155,7 +1229,7 @@ export class QQBot {
     /** Whether to let the server send the message immediately. */
     srvSendMsg?: boolean;
     onProgress?: (uploaded: number, total: number) => void;
-  }): Promise<UploadMediaResponse> {
+  } & OperationOptions): Promise<UploadMediaResponse> {
     const sources = [opts.url, opts.fileData, opts.buffer, opts.localPath].filter(
       (v) => v !== undefined,
     );
@@ -1167,13 +1241,32 @@ export class QQBot {
     }
 
     const size = await this.computeSourceSize(opts);
-    const useChunked = size !== null && size >= LARGE_FILE_THRESHOLD;
+    // QQ soft limits: image 20MB, video 30MB, voice 20MB. Larger payloads are
+    // uploaded as a generic file instead of relying on server-side downgrade.
+    const requestedFileType = opts.fileType;
+    const effectiveFileType = size !== null
+      && requestedFileType !== MediaFileType.FILE
+      && size > getMaxUploadSize(requestedFileType)
+      ? MediaFileType.FILE
+      : requestedFileType;
+    if (effectiveFileType !== requestedFileType) {
+      this.logger?.warn?.(
+        `[qqbot] uploadMedia: ${getFileTypeName(requestedFileType)} exceeds soft limit; uploading as file`,
+      );
+    }
+    // Only local files and in-memory buffers can be read in chunks. A large
+    // fileData/url source must keep using the single-request upload path.
+    const chunkableSource = opts.localPath !== undefined || opts.buffer !== undefined;
+    const useChunked = chunkableSource && size !== null && size >= LARGE_FILE_THRESHOLD;
 
     // Auto-fill fileName from localPath or URL when not explicitly provided
     const fileName = opts.fileName
       ?? (opts.localPath ? path.basename(opts.localPath) : undefined)
       ?? (opts.url ? decodeURIComponent(path.basename(new URL(opts.url).pathname)) || undefined : undefined);
 
+    if (useChunked && opts.srvSendMsg) {
+      throw new Error("uploadMedia: srvSendMsg is not supported for chunked uploads; use sendMedia() instead");
+    }
     if (useChunked && (opts.localPath || opts.buffer)) {
       const source = opts.localPath
         ? { kind: "localPath" as const, path: opts.localPath, size: size! }
@@ -1185,20 +1278,22 @@ export class QQBot {
       return this.chunkedMediaApi.uploadChunked({
         scope: opts.target.scope,
         targetId: opts.target.targetId,
-        fileType: opts.fileType,
+        fileType: effectiveFileType,
         source,
         creds: this.creds,
         fileName,
         onProgress: opts.onProgress
           ? (p) => opts.onProgress!(p.uploadedBytes, p.totalBytes)
           : undefined,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
       });
     }
 
     return this.mediaApi.uploadMedia(
       opts.target.scope,
       opts.target.targetId,
-      opts.fileType,
+      effectiveFileType,
       this.creds,
       {
         url: opts.url,
@@ -1207,6 +1302,8 @@ export class QQBot {
         localPath: opts.localPath,
         srvSendMsg: opts.srvSendMsg,
         fileName,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
       },
     );
   }
@@ -1225,7 +1322,7 @@ export class QQBot {
     /** Optional caption (sent as the `content` field). */
     content?: string;
     onProgress?: (uploaded: number, total: number) => void;
-  }): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
+  } & OperationOptions): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
     const upload = await this.uploadMedia({ ...opts, srvSendMsg: false });
     const message = await this.mediaApi.sendMediaMessage(
       opts.target.scope,
@@ -1236,6 +1333,8 @@ export class QQBot {
         msgId: opts.target.msgId,
         eventId: opts.target.eventId,
         content: opts.content,
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
       },
     );
     return { upload, message };
@@ -1245,7 +1344,7 @@ export class QQBot {
   async sendImage(
     target: ReplyTarget,
     source: { url?: string; buffer?: Buffer; localPath?: string },
-    opts?: { content?: string; onProgress?: (uploaded: number, total: number) => void },
+    opts?: { content?: string; onProgress?: (uploaded: number, total: number) => void } & OperationOptions,
   ): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
     return this.sendMedia({
       target,
@@ -1253,6 +1352,8 @@ export class QQBot {
       ...source,
       content: opts?.content,
       onProgress: opts?.onProgress,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
     });
   }
 
@@ -1260,7 +1361,7 @@ export class QQBot {
   async sendVideo(
     target: ReplyTarget,
     source: { url?: string; buffer?: Buffer; localPath?: string },
-    opts?: { content?: string; onProgress?: (uploaded: number, total: number) => void },
+    opts?: { content?: string; onProgress?: (uploaded: number, total: number) => void } & OperationOptions,
   ): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
     return this.sendMedia({
       target,
@@ -1268,6 +1369,8 @@ export class QQBot {
       ...source,
       content: opts?.content,
       onProgress: opts?.onProgress,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
     });
   }
 
@@ -1275,13 +1378,15 @@ export class QQBot {
   async sendVoice(
     target: ReplyTarget,
     source: { url?: string; buffer?: Buffer; localPath?: string },
-    opts?: { onProgress?: (uploaded: number, total: number) => void },
+    opts?: { onProgress?: (uploaded: number, total: number) => void } & OperationOptions,
   ): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
     return this.sendMedia({
       target,
       fileType: MediaFileType.VOICE,
       ...source,
       onProgress: opts?.onProgress,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
     });
   }
 
@@ -1293,7 +1398,7 @@ export class QQBot {
       fileName?: string;
       content?: string;
       onProgress?: (uploaded: number, total: number) => void;
-    },
+    } & OperationOptions,
   ): Promise<{ upload: UploadMediaResponse; message: MessageResponse | undefined }> {
     return this.sendMedia({
       target,
@@ -1302,6 +1407,8 @@ export class QQBot {
       fileName: opts?.fileName,
       content: opts?.content,
       onProgress: opts?.onProgress,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
     });
   }
 

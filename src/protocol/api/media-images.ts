@@ -29,15 +29,16 @@ import {
   type MediaImageListResponse,
   type MediaImagePrepareRequest,
   type MediaImagePrepareResponse,
+  type OperationOptions,
   type UploadMarkdownImageOptions,
   type UploadMarkdownImageResponse,
 } from "../types.js";
-import { formatErrorMessage } from "../utils/format.js";
 import { formatFileSize } from "../utils/format.js";
 import { parseImageSize } from "../utils/image-size.js";
 import { sanitizeFileName } from "../utils/file-utils.js";
 import { tryParseDataUrl } from "../utils/media-source.js";
 import { ApiClient } from "./api-client.js";
+import { executeOnce, FetchTransport } from "./http-transport.js";
 import {
   mediaImageCompletePath,
   mediaImageDeletePath,
@@ -56,7 +57,7 @@ const MIME_TO_EXT: Readonly<Record<MarkdownImageMimeType, string>> = {
 /** Accepted file extensions per content type (docs: extension must match content_type). */
 const MIME_EXTENSIONS: Readonly<Record<MarkdownImageMimeType, readonly string[]>> = {
   "image/png": ["png"],
-  "image/jpeg": ["jpeg"],
+  "image/jpeg": ["jpeg", "jpg"],
   "image/gif": ["gif"],
   "image/webp": ["webp"],
 };
@@ -188,8 +189,11 @@ async function readUploadBytes(opts: UploadMarkdownImageOptions): Promise<Buffer
  * full 3-step upload; the individual steps are exposed for callers that need
  * finer control.
  */
+const MEDIA_IMAGE_PUT_PATH = "/media-images/put";
+
 export class MediaImageApi {
   private readonly client: ApiClient;
+  private readonly transport = new FetchTransport();
   private readonly tokenManager: TokenManager;
   private readonly logger?: Logger;
 
@@ -203,12 +207,13 @@ export class MediaImageApi {
   async prepare(
     body: MediaImagePrepareRequest,
     creds: Credentials,
-    signal?: AbortSignal,
+    options: OperationOptions = {},
   ): Promise<MediaImagePrepareResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const path = mediaImagePreparePath();
     const result = await this.client.request<MediaImagePrepareResponse>(token, "POST", path, body, {
-      signal,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
     });
     if (
       !result ||
@@ -231,34 +236,36 @@ export class MediaImageApi {
     presignedUrl: string,
     data: Buffer,
     contentType: MarkdownImageMimeType,
-    signal?: AbortSignal,
+    options: OperationOptions = {},
   ): Promise<string | undefined> {
-    let response: Response;
-    try {
-      response = await fetch(presignedUrl, {
+    const raw = await executeOnce(
+      {
         method: "PUT",
+        url: presignedUrl,
         headers: { "Content-Type": contentType },
-        body: data as unknown as RequestInit["body"],
-        signal,
-      });
-    } catch (err) {
-      throw new ApiError(`PUT presigned media image failed: ${formatErrorMessage(err)}`, 0, presignedUrl);
-    }
-    if (response.status >= 400) {
-      let text = "";
-      try {
-        text = await response.text();
-      } catch (readError) {
-        void readError;
-      }
-      const preview = text.trim().slice(0, 200);
+        body: data,
+        errorPath: MEDIA_IMAGE_PUT_PATH,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+      },
+      this.transport,
+      300_000,
+    );
+
+    if (raw.status < 200 || raw.status >= 300) {
+      const preview = new TextDecoder().decode(raw.body).trim().slice(0, 200);
       throw new ApiError(
-        `PUT presigned media image answered ${response.status}${preview ? `: ${preview}` : ""}`,
-        response.status,
-        presignedUrl,
+        `PUT presigned media image answered ${raw.status}${preview ? `: ${preview}` : ""}`,
+        raw.status,
+        MEDIA_IMAGE_PUT_PATH,
+        undefined,
+        undefined,
+        undefined,
+        { traceId: raw.traceId },
       );
     }
-    const rawEtag = response.headers.get("etag");
+
+    const rawEtag = raw.headers.get("etag");
     if (!rawEtag) return undefined;
     const etag = rawEtag.replace(/^W\//, "").replace(/^"|"$/g, "").trim();
     return etag || undefined;
@@ -268,12 +275,13 @@ export class MediaImageApi {
   async complete(
     body: MediaImageCompleteRequest,
     creds: Credentials,
-    signal?: AbortSignal,
+    options: OperationOptions = {},
   ): Promise<MediaImageCompleteResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
     const path = mediaImageCompletePath();
     const result = await this.client.request<MediaImageCompleteResponse>(token, "POST", path, body, {
-      signal,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
     });
     const url = typeof result?.url === "string" ? result.url.trim() : "";
     if (!url) {
@@ -287,20 +295,25 @@ export class MediaImageApi {
     creds: Credentials,
     opts: ListMarkdownImagesOptions = {},
   ): Promise<MediaImageListResponse> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, opts);
     const path = opts.cursor
       ? `${mediaImagesPath()}?cursor=${encodeURIComponent(opts.cursor)}`
       : mediaImagesPath();
     const raw = await this.client.request<unknown>(token, "GET", path, undefined, {
       signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
     });
     return normalizeMediaImageList(raw);
   }
 
   /** Delete one markdown image material. */
-  async delete(imageId: string, creds: Credentials, signal?: AbortSignal): Promise<void> {
-    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    await this.client.request(token, "DELETE", mediaImageDeletePath(imageId), undefined, { signal });
+  async delete(imageId: string, creds: Credentials, options: OperationOptions = {}): Promise<void> {
+    const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret, options);
+    await this.client.request(token, "DELETE", mediaImageDeletePath(imageId), undefined, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      responseType: "none",
+    });
   }
 
   /**
@@ -311,7 +324,6 @@ export class MediaImageApi {
    * @returns platform material id, `qqbot-media://` URI, TTL and parsed dimensions.
    */
   async upload(creds: Credentials, opts: UploadMarkdownImageOptions): Promise<UploadMarkdownImageResponse> {
-    const signal = opts.signal;
     const bytes = await readUploadBytes(opts);
     if (bytes.length === 0) {
       throw new Error("uploadMarkdownImage: image data is empty");
@@ -339,12 +351,13 @@ export class MediaImageApi {
       sha1,
     };
 
-    const prepared = await this.prepare(prepareBody, creds, signal);
-    const uploadEtag = await this.put(prepared.presigned_url, bytes, contentType, signal);
+    const options: OperationOptions = { signal: opts.signal, timeoutMs: opts.timeoutMs };
+    const prepared = await this.prepare(prepareBody, creds, options);
+    const uploadEtag = await this.put(prepared.presigned_url, bytes, contentType, options);
     const completed = await this.complete(
       { upload_id: prepared.upload_id, md5: uploadEtag ?? md5 },
       creds,
-      signal,
+      options,
     );
 
     const ttl =

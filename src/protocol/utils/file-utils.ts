@@ -13,17 +13,17 @@ import { MediaFileType } from "../types.js";
 export const MAX_UPLOAD_SIZE = 20 * 1024 * 1024;
 
 /** Absolute upper bound enforced on the chunked upload path. */
-export const CHUNKED_UPLOAD_MAX_SIZE = 100 * 1024 * 1024;
+export const CHUNKED_UPLOAD_MAX_SIZE = 200 * 1024 * 1024;
 
 /** Threshold above which uploads are dispatched to the chunked path. */
 export const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
 
 /** Per-{@link MediaFileType} upload metadata. */
 export const MEDIA_FILE_TYPE_INFO: Record<MediaFileType, { maxSize: number; name: string }> = {
-  [MediaFileType.IMAGE]: { maxSize: 30 * 1024 * 1024, name: "image" },
-  [MediaFileType.VIDEO]: { maxSize: 100 * 1024 * 1024, name: "video" },
+  [MediaFileType.IMAGE]: { maxSize: 20 * 1024 * 1024, name: "image" },
+  [MediaFileType.VIDEO]: { maxSize: 30 * 1024 * 1024, name: "video" },
   [MediaFileType.VOICE]: { maxSize: 20 * 1024 * 1024, name: "voice" },
-  [MediaFileType.FILE]: { maxSize: 100 * 1024 * 1024, name: "file" },
+  [MediaFileType.FILE]: { maxSize: 200 * 1024 * 1024, name: "file" },
 };
 
 export function getFileTypeName(fileType: number): string {

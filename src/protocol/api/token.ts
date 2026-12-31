@@ -5,8 +5,11 @@
  * All state encapsulated in the class — no module-level globals.
  */
 
-import type { Logger } from "../types.js";
+import { ApiError, type Logger, type OperationOptions } from "../types.js";
 import { formatErrorMessage } from "../utils/format.js";
+import { executeOnce, FetchTransport, parseRetryAfterMs } from "./http-transport.js";
+import { normalizeBizCode } from "./platform-errors.js";
+import { resolveTimeoutMs } from "../utils/timeout.js";
 
 const DEFAULT_TOKEN_BASE_URL = "https://api.bot.qq.com";
 const TOKEN_PATH = "/app/getAppAccessToken";
@@ -33,6 +36,7 @@ export class TokenManager {
   private readonly logger?: Logger;
   private readonly resolveUserAgent: () => string;
   private readonly baseUrl: string;
+  private readonly transport = new FetchTransport();
 
   constructor(config?: { logger?: Logger; userAgent?: string | (() => string); baseUrl?: string }) {
     this.logger = config?.logger;
@@ -41,7 +45,17 @@ export class TokenManager {
     this.baseUrl = config?.baseUrl ?? DEFAULT_TOKEN_BASE_URL;
   }
 
-  async getAccessToken(appId: string, clientSecret: string): Promise<string> {
+  async getAccessToken(
+    appId: string,
+    clientSecret: string,
+    options: OperationOptions = {},
+  ): Promise<string> {
+    if (options.signal?.aborted) {
+      throw new ApiError(`Request aborted [${TOKEN_PATH}]`, 0, TOKEN_PATH, undefined, undefined, "aborted");
+    }
+    if (options.timeoutMs !== undefined) {
+      resolveTimeoutMs(options.timeoutMs, DEFAULT_TOKEN_TIMEOUT_MS);
+    }
     const normalizedId = appId.trim();
     const cached = this.cache.get(normalizedId);
 
@@ -56,7 +70,7 @@ export class TokenManager {
     let pending = this.fetchPromises.get(normalizedId);
     if (pending) {
       this.logger?.debug?.(`[qqbot:token:${normalizedId}] Fetch in progress, reusing promise`);
-      return pending;
+      return this.waitForToken(pending, options);
     }
 
     pending = (async () => {
@@ -68,7 +82,53 @@ export class TokenManager {
     })();
 
     this.fetchPromises.set(normalizedId, pending);
-    return pending;
+    return this.waitForToken(pending, options);
+  }
+
+  /**
+   * A caller's signal/timeout only cancels its own wait. The shared token
+   * request keeps running for other callers.
+   */
+  private waitForToken(pending: Promise<string>, options: OperationOptions): Promise<string> {
+    const { signal, timeoutMs } = options;
+    if (!signal && timeoutMs === undefined) return pending;
+
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const fail = (reason: "aborted" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ApiError(`Token wait ${reason} [${TOKEN_PATH}]`, 0, TOKEN_PATH, undefined, undefined, reason));
+      };
+      const onAbort = () => fail("aborted");
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => fail("timeout"), resolveTimeoutMs(timeoutMs, DEFAULT_TOKEN_TIMEOUT_MS));
+      }
+
+      pending.then(
+        (token) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(token);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      );
+    });
   }
 
   clearCache(appId?: string): void {
@@ -195,55 +255,86 @@ export class TokenManager {
     const url = `${this.baseUrl}${TOKEN_PATH}`;
     this.logger?.debug?.(`[qqbot:token:${appId}] >>> POST ${url}`);
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DEFAULT_TOKEN_TIMEOUT_MS);
-
-    let response: Response;
-    try {
-      response = await fetch(url, {
+    const raw = await executeOnce(
+      {
         method: "POST",
+        url,
         headers: {
           "Content-Type": "application/json",
           "User-Agent": this.resolveUserAgent(),
         },
         body: JSON.stringify({ appId, clientSecret }),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      this.logger?.error?.(`[qqbot:token:${appId}] Network error: ${formatErrorMessage(err)}`);
-      throw new Error(`Network error getting access_token: ${formatErrorMessage(err)}`, {
-        cause: err,
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
-
-    const traceId = response.headers.get("x-tps-trace-id") ?? "";
-    this.logger?.debug?.(
-      `[qqbot:token:${appId}] <<< ${response.status}${traceId ? ` | TraceId: ${traceId}` : ""}`,
+        errorPath: TOKEN_PATH,
+        timeoutMs: DEFAULT_TOKEN_TIMEOUT_MS,
+      },
+      this.transport,
+      DEFAULT_TOKEN_TIMEOUT_MS,
     );
 
-    if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
-      throw new Error(
-        `Token fetch failed: HTTP ${response.status}${errorBody ? ` — ${errorBody.slice(0, 200)}` : ""}`,
+    const rawBody = new TextDecoder().decode(raw.body);
+    const traceId = raw.traceId;
+    this.logger?.debug?.(
+      `[qqbot:token:${appId}] <<< ${raw.status}${traceId ? ` | TraceId: ${traceId}` : ""}`,
+    );
+    const logBody = rawBody.replace(/"access_token"\s*:\s*"[^"]+"/g, '"access_token": "***"');
+    this.logger?.debug?.(`[qqbot:token:${appId}] <<< Body: ${logBody}`);
+
+    const retryAfterMs = raw.status === 429 || raw.status >= 500
+      ? parseRetryAfterMs(raw.headers.get("retry-after"))
+      : undefined;
+    const contentType = raw.headers.get("content-type") ?? "";
+    if (contentType.includes("text/html") || rawBody.trimStart().startsWith("<")) {
+      throw new ApiError(
+        `Token fetch failed [${TOKEN_PATH}]: HTTP ${raw.status} (non-JSON response)`,
+        raw.status,
+        TOKEN_PATH,
+        undefined,
+        rawBody.slice(0, 200),
+        undefined,
+        { traceId, retryAfterMs },
       );
     }
 
-    let data: { access_token?: string; expires_in?: number };
+    let data: { access_token?: string; expires_in?: number; code?: unknown; err_code?: unknown; message?: string };
     try {
-      const rawBody = await response.text();
-      const logBody = rawBody.replace(/"access_token"\s*:\s*"[^"]+"/g, '"access_token": "***"');
-      this.logger?.debug?.(`[qqbot:token:${appId}] <<< Body: ${logBody}`);
       data = JSON.parse(rawBody);
     } catch (err) {
-      throw new Error(`Failed to parse access_token response: ${formatErrorMessage(err)}`, {
-        cause: err,
-      });
+      if (raw.status < 200 || raw.status >= 300) {
+        throw new ApiError(
+          `Token fetch failed [${TOKEN_PATH}]: HTTP ${raw.status}`,
+          raw.status,
+          TOKEN_PATH,
+          undefined,
+          rawBody.slice(0, 200),
+          undefined,
+          { traceId, retryAfterMs, cause: err },
+        );
+      }
+      throw new ApiError(
+        `Failed to parse access_token response [${TOKEN_PATH}]: ${formatErrorMessage(err)}`,
+        raw.status,
+        TOKEN_PATH,
+        undefined,
+        undefined,
+        undefined,
+        { cause: err, traceId },
+      );
     }
 
-    if (!data.access_token) {
-      throw new Error(`Failed to get access_token: ${JSON.stringify(data)}`);
+    const bizCode = normalizeBizCode(data.code) ?? normalizeBizCode(data.err_code);
+    const effectiveRetryAfterMs = retryAfterMs ?? (bizCode === 100001
+      ? parseRetryAfterMs(raw.headers.get("retry-after"))
+      : undefined);
+    if (raw.status < 200 || raw.status >= 300 || !data.access_token) {
+      throw new ApiError(
+        `Token fetch failed [${TOKEN_PATH}]: HTTP ${raw.status}${data.message ? ` — ${data.message}` : ""}`,
+        raw.status,
+        TOKEN_PATH,
+        bizCode,
+        data.message,
+        undefined,
+        { traceId, retryAfterMs: effectiveRetryAfterMs },
+      );
     }
 
     const expiresAt = Date.now() + (data.expires_in ?? 7200) * 1000;

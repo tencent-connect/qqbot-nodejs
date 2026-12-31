@@ -10,6 +10,16 @@
 export * from "./types.js";
 
 // ---- API ----
+export {
+  PLATFORM_ERROR_CODES,
+  describePlatformError,
+  isPlatformErrorCode,
+  isRateLimitError,
+  isRetryableError,
+  type PlatformErrorCategory,
+  type PlatformErrorInfo,
+  type PlatformErrorRetry,
+} from "./api/platform-errors.js";
 export { ApiClient, type RequestOptions } from "./api/api-client.js";
 export { TokenManager, type BackgroundRefreshOptions } from "./api/token.js";
 export {
@@ -67,6 +77,7 @@ export {
 // ---- Gateway ----
 export {
   FULL_INTENTS,
+  INTENTS,
   GatewayCloseCode,
   GatewayEvent,
   GatewayOp,
@@ -86,7 +97,7 @@ export {
   type CloseAction,
   type ReconnectPolicy,
 } from "./gateway/reconnect.js";
-export { GatewayError, GatewayErrorCode } from "./gateway/errors.js";
+export { GatewayError, GatewayErrorCode, isGatewayError } from "./gateway/errors.js";
 export {
   dispatchEvent,
   interactionEventId,

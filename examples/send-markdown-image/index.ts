@@ -118,7 +118,7 @@ async function handleSend(msg: QQBotInboundMessage): Promise<void> {
     );
 
     if (DELETE_IMAGE) {
-      await bot.deleteMarkdownImage(material.image_id, ac.signal);
+      await bot.deleteMarkdownImage(material.image_id, { signal: ac.signal });
       if (lastImageId === material.image_id) {
         lastImageId = undefined;
       }
@@ -181,7 +181,7 @@ async function handleDelete(msg: QQBotInboundMessage, arg: string): Promise<void
   }
   console.error(`\n→ /delete 触发，删除素材 ${imageId}`);
   try {
-    await bot.deleteMarkdownImage(imageId, ac.signal);
+    await bot.deleteMarkdownImage(imageId, { signal: ac.signal });
     if (lastImageId === imageId) {
       lastImageId = undefined;
     }

@@ -3,9 +3,8 @@
 > Tencent QQ 开放平台 Node.js SDK，提供与 QQ 机器人开放平台对接所需的全部协议层能力：
 > HTTP REST、WebSocket Gateway、消息收发、媒体上传（含大文件分块）、C2C 流式消息（`stream_messages`）。
 >
-> 本 SDK 与 [`@line/bot-sdk`](https://github.com/line/line-bot-sdk-nodejs)、
-> [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk) 这类官方客户端定位一致：
-> **只关心协议 + 类型，不携带任何上层业务概念**。
+> **核心只关心协议 + 类型，不携带上层业务概念**。中间件、存储、slash command 等可选框架能力
+> 通过 `@tencent-connect/qqbot-nodejs/middleware`、`/storage` 子路径单独引入。
 
 ---
 
@@ -354,7 +353,8 @@ const keyboard: InlineKeyboard = {
   },
 };
 
-await bot.sendTextWithKeyboard(target, "请确认", keyboard);
+// QQ 仅在 markdown 消息上渲染消息按钮
+await bot.sendMarkdown(target, "请确认", { keyboard });
 ```
 
 按钮点击会触发 `interaction` 事件，详见 §12。
@@ -374,6 +374,43 @@ await bot.sendText({ scope: "c2c", targetId: userOpenid }, "周报来了");
 ```
 
 主动消息有调用频次/额度限制，请阅读 QQ 开放平台官方文档。
+
+### 9.5 高层发送与底层精确发送
+
+- 高层便捷方法：`send()`、`sendText()`、`sendMarkdown()`、`sendMedia()` 等。
+- 底层精确原语：`sendRawMessage(target, body)` 原样发送 wire body，不自动补 `msg_seq`、不推断 `msg_type`；
+  需要自己管理被动回复序号时使用它。
+
+```ts
+await bot.sendRawMessage(
+  { scope: "c2c", targetId: userOpenid },
+  { msg_type: 0, content: "hello", msg_id, msg_seq: 1 },
+);
+```
+
+### 9.6 取消与超时
+
+发送、媒体上传和流式接口支持可选的取消与超时控制：
+
+```ts
+const controller = new AbortController();
+
+await bot.sendText(target, "hello", {
+  signal: controller.signal,
+  timeoutMs: 5000,
+});
+
+await bot.uploadMedia({
+  target,
+  fileType: MediaFileType.IMAGE,
+  url: "https://example.com/a.png",
+  signal: controller.signal,
+});
+```
+
+`ReplyTarget.targetId` 是通用会话对端 id；C2C 专用流式/typing 接口继续使用平台字段名 `openid`。
+
+`timeoutMs` 作用于**每一次底层 HTTP 请求**，不是整个多步骤操作的总时长。例如分片上传会分别约束每个分片请求。需要整个操作的 deadline 时，可由调用方组合 `AbortSignal.timeout()`。取消和超时会抛出带 `reason` 的 `ApiError`，可用 `isAbortError` / `isTimeoutError` 区分。
 
 ## 10. 媒体上传与发送
 
@@ -412,12 +449,14 @@ upload_prepare → PUT 到 COS 预签名 URL → upload_part_finish → complete
 
 | 媒体类型 | 枚举值 | 上限 |
 | :--- | :--- | ---: |
-| `IMAGE` | `MediaFileType.IMAGE` (=1) | 30 MB |
-| `VIDEO` | `MediaFileType.VIDEO` (=2) | 100 MB |
+| `IMAGE` | `MediaFileType.IMAGE` (=1) | 20 MB |
+| `VIDEO` | `MediaFileType.VIDEO` (=2) | 30 MB |
 | `VOICE` | `MediaFileType.VOICE` (=3) | 20 MB |
-| `FILE`  | `MediaFileType.FILE`  (=4) | 100 MB |
+| `FILE`  | `MediaFileType.FILE`  (=4) | 200 MB |
 
 可通过 `getMaxUploadSize(fileType)` 程序化查询。
+
+以上是 QQ 官方软限制。超过软限制时，SDK 会自动把图片 / 视频 / 语音降级为 `FILE` 类型上传；200 MB 是平台硬限制。
 
 ### 10.4 发送图片
 
@@ -468,7 +507,7 @@ console.log(upload.file_uuid, upload.file_info, upload.ttl);
 随后你可以用 `file_info` 在 TTL 内多次复用：
 
 ```ts
-await bot.messageApi.sendMediaMessage(
+await bot.mediaApi.sendMediaMessage(
   target.scope,
   target.targetId,
   upload.file_info,
@@ -550,7 +589,23 @@ const stream = bot.openStream({
   target: msg.replyTarget,
   throttleMs: 300,        // 至少 300ms
   eventId: "trace-xyz",   // 默认 = msg.replyTarget.msgId
+  signal: controller.signal,
+  timeoutMs: 5000,
 });
+```
+
+底层也可以直接发送单帧，自行管理 `index` / `msg_seq`：
+
+```ts
+await bot.sendStreamMessage(userOpenid, {
+  input_mode: StreamInputMode.REPLACE,
+  input_state: StreamInputState.GENERATING,
+  content_type: StreamContentType.MARKDOWN,
+  content_raw: "hello",
+  msg_id: msg.replyTarget.msgId!,
+  msg_seq: 1,
+  index: 0,
+}, { signal: controller.signal, timeoutMs: 5000 });
 ```
 
 ### 11.4 配套示例
@@ -559,6 +614,24 @@ const stream = bot.openStream({
 推送 100 字内容，验证整条 `stream_messages` 链路（可选设置 `QQBOT_TARGET_OPENID` 限定触发用户）。
 
 ## 12. 交互事件（按钮）
+
+发送按钮消息时必须使用 Markdown；QQ 不会在普通文本消息上渲染 `keyboard`：
+
+```ts
+await bot.sendMarkdown(target, "请确认", {
+  keyboard: {
+    content: {
+      rows: [{
+        buttons: [{
+          id: "btn-confirm",
+          render_data: { label: "确认", visited_label: "已确认", style: 1 },
+          action: { type: 1, permission: { type: 2 }, data: "confirmed" },
+        }],
+      }],
+    },
+  },
+});
+```
 
 按钮被点击时，机器人会收到 `INTERACTION_CREATE` 事件。SDK 会派生好 `ctx.replyTarget`，直接用于被动回复：
 
@@ -623,8 +696,23 @@ try {
 | :--- | :--- |
 | `httpStatus` | HTTP 状态码（`0` = 网络错误 / 超时） |
 | `path` | 请求路径，例如 `/v2/users/{id}/messages` |
-| `bizCode` | 业务错误码（`code` 或 `err_code`） |
+| `bizCode` | 业务错误码（`code` 或 `err_code`，字符串会归一为数字） |
 | `bizMessage` | 服务端原始 message |
+| `reason` | 传输层失败分类：`aborted` / `timeout` / `network` |
+| `retryAfterMs` | 服务端建议的等待时间（来自 `Retry-After`） |
+| `traceId` | 平台链路 id（`x-tps-trace-id`），排查问题时提供给平台 |
+| `cause` | 底层异常（标准 `Error.cause`） |
+
+可用 helper 做结构化判断，不要依赖错误文案：
+
+```ts
+import { isAbortError, isApiError, isRateLimitError, isTimeoutError } from "@tencent-connect/qqbot-nodejs";
+
+if (isAbortError(error)) return;                 // 调用方取消
+if (isTimeoutError(error)) { /* 请求超时 */ }
+if (isRateLimitError(error)) { /* 限流；是否重试还要看 bizCode */ }
+if (isApiError(error)) console.log(error.httpStatus, error.bizCode, error.traceId);
+```
 
 ### 13.2 `UploadDailyLimitExceededError`
 
@@ -651,10 +739,12 @@ try {
 
 SDK 已为以下场景内置自动重试，**调用方不需要再包一层 retry**：
 
-- 上传 `POST /files`：3 次指数退避。
-- `upload_part_finish`：先快速重试，命中可重试错误码后进入 *持久重试循环*（最长 10 分钟）。
-- `complete_upload`：3 次指数退避。
+- 上传 `POST /files`：仅对网络错误、5xx、429 重试；超时不重试；`srvSendMsg=true` 时不自动重试。
+- `upload_part_finish`：普通错误按策略重试；命中 `40093001` 后进入 *持久重试循环*，使用平台 `upload_config.retry_timeout`，最长 10 分钟。
+- `complete_upload`：网络错误、5xx、429、超时可重试，总时限 10 分钟。
 - WebSocket Gateway：按关闭码处理 + 退避重连（默认无限），见 §7.3。
+
+所有重试都会遵守 `Retry-After`（作为等待下限），单次等待超过 30 秒直接失败；退避期间可被 `AbortSignal` 取消。
 
 ## 14. 高级用法
 
@@ -738,12 +828,17 @@ import {
   ApiClient, RequestOptions,
   TokenManager, BackgroundRefreshOptions,
   MessageApi, MediaApi, ChunkedMediaApi,
+  OperationOptions,
 
   // 重试
   withRetry,
   buildPartFinishPersistentPolicy,
   COMPLETE_UPLOAD_RETRY_POLICY,
   UPLOAD_RETRY_POLICY,
+
+  // 平台错误码
+  PLATFORM_ERROR_CODES, describePlatformError, isPlatformErrorCode,
+  isRateLimitError, isRetryableError,
 
   // 路由
   messagePath, mediaUploadPath, streamMessagePath, gatewayPath,
@@ -845,10 +940,13 @@ src/
 ├── index.ts              ← 公开 API
 └── protocol/             ← 协议层（HTTP / WebSocket / 类型）
     ├── api/
+    │   ├── http-transport.ts     executeOnce + Fetch/NodeHttps transport
     │   ├── api-client.ts         HTTP 客户端
+    │   ├── platform-errors.ts    平台错误码注册表 + helper
     │   ├── token.ts              access_token 管理
     │   ├── messages.ts           消息发送
     │   ├── media.ts              小文件上传
+    │   ├── media-images.ts       Markdown 内联图片上传
     │   ├── media-chunked.ts      大文件分块上传
     │   ├── retry.ts              重试引擎
     │   └── routes.ts             路由模板
@@ -869,7 +967,7 @@ src/
 
 ## 18. 内置示例
 
-仓库 `examples/` 下提供 6 个可直接运行的示例：
+仓库 `examples/` 下提供以下可直接运行的示例：
 
 | 路径 | 说明 |
 | :--- | :--- |
@@ -878,6 +976,7 @@ src/
 | `examples/webhook/` | Webhook（HTTP 回调）传输模式 |
 | `examples/send-plain-100/` | 等触发后向指定用户发一条 100 字普通文本，验证 `messages` 通道 |
 | `examples/send-streaming-100/` | 等触发后以 ≈2 字/秒流式推送 100 字，验证 `stream_messages` 通道 |
+| `examples/sdk-verify/` | 真实平台集成检查：文本 / 流式 / 媒体 / 按钮 / 重启 / 脱敏 |
 | `examples/send-markdown-image/` | 等触发后上传 markdown 内联图片素材并发送 `msg_type: 2` 图文消息，演示上传/列表/删除 |
 
 > 示例代码用 `process.env.QQBOT_APP_ID` / `process.env.QQBOT_APP_SECRET` 读取凭证

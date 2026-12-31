@@ -143,6 +143,12 @@ describe('uploadMarkdownImage', () => {
     await expect(
       bot.uploadMarkdownImage({ buffer: pngBuffer(), fileName: 'chart.jpg' }),
     ).rejects.toThrow(/does not match content_type/);
+    await expect(
+      bot.uploadMarkdownImage({
+        buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00]),
+        fileName: 'photo.jpg',
+      }),
+    ).resolves.toMatchObject({ file_name: 'photo.jpg' });
   });
 
   it('rejects invalid inputs before calling the platform', async () => {

@@ -1,14 +1,20 @@
 # Unreleased
 
-### Features
+### Added
 
-* **media:** markdown inline image materials — `uploadMarkdownImage` / `listMarkdownImages` / `deleteMarkdownImage` (plus `send-markdown-image` example)
-* **api:** `ApiClient` request options accept `signal` for cancellation
+* Markdown inline image APIs (`uploadMarkdownImage`, `listMarkdownImages`, `deleteMarkdownImage`)
+* Platform error-code helpers; richer `ApiError` (`cause`, `retryAfterMs`, `traceId`) and `RetryPolicy`
 
-### Behavior changes
+### Changed
 
+* Upload limits match QQ docs (image 20 MB, video 30 MB, voice 20 MB, file 200 MB); oversized media is uploaded as `FILE`
+* `sendWakeup()` accepts passive ids; `MsgType` adds 6/8; `ApiError.message` is English
 * **api:** the default base URL for OpenAPI and token requests is now `https://api.bot.qq.com`; override with `baseUrl` / `tokenBaseUrl`
 * **gateway:** the WebSocket address still comes from `GET /gateway`
+
+### Fixed
+
+* Timeout/cancel classification, streaming DONE/cancel, chunked 403/cancellation, Token shared waits, 204 handling, and log redaction
 
 # 1.1.0 (2026-12-02)
 

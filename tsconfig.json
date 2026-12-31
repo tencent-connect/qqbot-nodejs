@@ -13,6 +13,8 @@
     "declarationMap": true,
     "sourceMap": true,
     "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "noImplicitOverride": true,
     "noUncheckedIndexedAccess": false,
     "outDir": "dist",
     "rootDir": "src"

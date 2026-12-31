@@ -1,9 +1,20 @@
 # 未发布
 
-### 行为变更
+### 新增
 
+* Markdown 内联图片接口（`uploadMarkdownImage`、`listMarkdownImages`、`deleteMarkdownImage`）
+* 平台错误码 helper；`ApiError` 支持 `cause` / `retryAfterMs` / `traceId`，`RetryPolicy` 更灵活
+
+### 变更
+
+* 上传限制与 QQ 文档一致（图片 20MB、视频 30MB、语音 20MB、文件 200MB），超限媒体按 `FILE` 上传
+* `sendWakeup()` 接受被动回复 id；`MsgType` 新增 6/8；`ApiError.message` 改为英文
 * **api:** OpenAPI 与 token 的默认接入域名改为 `https://api.bot.qq.com`，可用 `baseUrl` / `tokenBaseUrl` 覆盖
 * **gateway:** WebSocket 地址仍以 `GET /gateway` 的返回为准
+
+### 修复
+
+* 超时/取消分类、流式 DONE/取消、分片 403 与取消、Token 共享等待、204 处理和日志脱敏
 
 # 1.1.0 (2026-12-02)
 

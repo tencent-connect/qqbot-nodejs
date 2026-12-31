@@ -69,9 +69,9 @@ describe('package entry (re-exports)', () => {
   it('exposes file size constants and helpers', () => {
     expect(LARGE_FILE_THRESHOLD).toBe(5 * 1024 * 1024);
     expect(MAX_UPLOAD_SIZE).toBe(20 * 1024 * 1024);
-    expect(CHUNKED_UPLOAD_MAX_SIZE).toBe(100 * 1024 * 1024);
+    expect(CHUNKED_UPLOAD_MAX_SIZE).toBe(200 * 1024 * 1024);
     expect(getFileTypeName(MediaFileType.IMAGE)).toBe('image');
-    expect(getMaxUploadSize(MediaFileType.IMAGE)).toBe(30 * 1024 * 1024);
+    expect(getMaxUploadSize(MediaFileType.IMAGE)).toBe(20 * 1024 * 1024);
   });
 
   it('exposes formatting helpers', () => {

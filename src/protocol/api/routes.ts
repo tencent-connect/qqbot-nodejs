@@ -7,31 +7,35 @@
 import type { ChatScope } from "../types.js";
 
 export function messagePath(scope: ChatScope, targetId: string): string {
-  return scope === "c2c" ? `/v2/users/${targetId}/messages` : `/v2/groups/${targetId}/messages`;
+  const id = encodeURIComponent(targetId);
+  return scope === "c2c" ? `/v2/users/${id}/messages` : `/v2/groups/${id}/messages`;
 }
 
 export function channelMessagePath(channelId: string): string {
-  return `/channels/${channelId}/messages`;
+  return `/channels/${encodeURIComponent(channelId)}/messages`;
 }
 
 export function dmMessagePath(guildId: string): string {
-  return `/dms/${guildId}/messages`;
+  return `/dms/${encodeURIComponent(guildId)}/messages`;
 }
 
 export function mediaUploadPath(scope: ChatScope, targetId: string): string {
-  return scope === "c2c" ? `/v2/users/${targetId}/files` : `/v2/groups/${targetId}/files`;
+  const id = encodeURIComponent(targetId);
+  return scope === "c2c" ? `/v2/users/${id}/files` : `/v2/groups/${id}/files`;
 }
 
 export function uploadPreparePath(scope: ChatScope, targetId: string): string {
+  const id = encodeURIComponent(targetId);
   return scope === "c2c"
-    ? `/v2/users/${targetId}/upload_prepare`
-    : `/v2/groups/${targetId}/upload_prepare`;
+    ? `/v2/users/${id}/upload_prepare`
+    : `/v2/groups/${id}/upload_prepare`;
 }
 
 export function uploadPartFinishPath(scope: ChatScope, targetId: string): string {
+  const id = encodeURIComponent(targetId);
   return scope === "c2c"
-    ? `/v2/users/${targetId}/upload_part_finish`
-    : `/v2/groups/${targetId}/upload_part_finish`;
+    ? `/v2/users/${id}/upload_part_finish`
+    : `/v2/groups/${id}/upload_part_finish`;
 }
 
 export function uploadCompletePath(scope: ChatScope, targetId: string): string {
@@ -39,7 +43,7 @@ export function uploadCompletePath(scope: ChatScope, targetId: string): string {
 }
 
 export function streamMessagePath(openid: string): string {
-  return `/v2/users/${openid}/stream_messages`;
+  return `/v2/users/${encodeURIComponent(openid)}/stream_messages`;
 }
 
 /** Collection path of inline markdown image materials (`GET /v2/media-images`). */
@@ -67,7 +71,7 @@ export function gatewayPath(): string {
 }
 
 export function interactionPath(interactionId: string): string {
-  return `/interactions/${interactionId}`;
+  return `/interactions/${encodeURIComponent(interactionId)}`;
 }
 
 /**

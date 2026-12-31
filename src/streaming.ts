@@ -7,14 +7,21 @@
  */
 
 import { MessageApi } from "./protocol/api/messages.js";
+import {
+  describePlatformError,
+  isPlatformErrorCode,
+} from "./protocol/api/platform-errors.js";
 import { getNextMsgSeq } from "./protocol/api/routes.js";
 import {
   StreamContentType,
   StreamInputMode,
   StreamInputState,
   type Credentials,
+  ApiError,
+  isApiError,
   type Logger,
   type MessageResponse,
+  type OperationOptions,
   type StreamMessageRequest,
 } from "./protocol/types.js";
 import { formatErrorMessage } from "./protocol/utils/format.js";
@@ -23,7 +30,7 @@ import { formatErrorMessage } from "./protocol/utils/format.js";
 const DEFAULT_THROTTLE_MS = 500;
 const MIN_THROTTLE_MS = 300;
 
-export interface StreamSessionOptions {
+export interface StreamSessionOptions extends OperationOptions {
   /** Target user openid. */
   openid: string;
   /** Inbound message id used to anchor the reply. */
@@ -47,7 +54,7 @@ export interface StreamSessionOptions {
  *
  * Usage:
  * ```ts
- * const stream = bot.openStream({ openid, msgId });
+ * const stream = bot.openStream({ target });
  * for (const chunk of chunks) {
  *   await stream.update(currentText);  // currentText is the full text so far
  * }
@@ -60,6 +67,8 @@ export interface StreamSessionOptions {
  */
 /** Maximum number of retries on rate-limit (429 / 50002). */
 const MAX_FLUSH_RETRIES = 3;
+/** Upper bound for a server-requested stream retry delay. */
+const MAX_STREAM_RETRY_AFTER_MS = 30_000;
 /** Base delay for exponential backoff on rate-limit (ms). */
 const RATE_LIMIT_BASE_DELAY_MS = 1000;
 
@@ -83,12 +92,37 @@ export class StreamSession {
   private flushInProgress = false;
   private flushPromise: Promise<MessageResponse | undefined> | null = null;
   private isCompleted = false;
+  private aborted = false;
+  private readonly internalAbort = new AbortController();
+  private readonly combinedAbort = new AbortController();
+  private readonly onSignalAbort?: () => void;
 
   constructor(api: MessageApi, opts: StreamSessionOptions) {
     this.api = api;
     this.opts = opts;
     this.throttleMs = Math.max(opts.throttleMs ?? DEFAULT_THROTTLE_MS, MIN_THROTTLE_MS);
     this.eventId = opts.eventId ?? opts.msgId;
+    this.internalAbort.signal.addEventListener(
+      "abort",
+      () => this.combinedAbort.abort(new DOMException("The stream was cancelled", "AbortError")),
+      { once: true },
+    );
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        this.aborted = true;
+        this.combinedAbort.abort(opts.signal.reason);
+      } else {
+        this.onSignalAbort = () => {
+          this.aborted = true;
+          this.combinedAbort.abort(opts.signal?.reason);
+          if (this.pendingTimer) {
+            clearTimeout(this.pendingTimer);
+            this.pendingTimer = null;
+          }
+        };
+        opts.signal.addEventListener("abort", this.onSignalAbort, { once: true });
+      }
+    }
   }
 
   /**
@@ -96,6 +130,7 @@ export class StreamSession {
    * throttle window.
    */
   async update(fullText: string): Promise<void> {
+    this.ensureNotAborted();
     if (this.isCompleted) {
       return;
     }
@@ -130,6 +165,7 @@ export class StreamSession {
 
   /** Mark the stream as DONE. Sends a final frame with the latest text. */
   async complete(): Promise<MessageResponse | undefined> {
+    this.ensureNotAborted();
     if (this.isCompleted) {
       return undefined;
     }
@@ -142,21 +178,90 @@ export class StreamSession {
     if (this.flushPromise) {
       await this.flushPromise.catch(() => {});
     }
-    return this.flush(StreamInputState.DONE);
+    try {
+      return await this.flush(StreamInputState.DONE);
+    } finally {
+      this.cleanupSignalListener();
+    }
   }
 
   /** Force-cancel without sending a DONE frame (caller must clean up). */
   cancel(): void {
     this.isCompleted = true;
+    this.internalAbort.abort();
+    this.cleanupSignalListener();
     if (this.pendingTimer) {
       clearTimeout(this.pendingTimer);
       this.pendingTimer = null;
     }
   }
 
+  private ensureNotAborted(): void {
+    if (this.aborted || this.opts.signal?.aborted) {
+      throw new ApiError(
+        `Request aborted [/v2/users/${this.opts.openid}/stream_messages]`,
+        0,
+        `/v2/users/${this.opts.openid}/stream_messages`,
+        undefined,
+        undefined,
+        "aborted",
+      );
+    }
+  }
+
+  private cleanupSignalListener(): void {
+    if (this.onSignalAbort) {
+      this.opts.signal?.removeEventListener("abort", this.onSignalAbort);
+    }
+  }
+
+  private async delay(ms: number): Promise<void> {
+    const external = this.opts.signal;
+    const internal = this.internalAbort.signal;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, ms);
+      const cleanup = () => {
+        clearTimeout(timer);
+        external?.removeEventListener("abort", onExternalAbort);
+        internal.removeEventListener("abort", onInternalAbort);
+      };
+      const onExternalAbort = () => {
+        cleanup();
+        reject(new ApiError(
+          `Request aborted [/v2/users/${this.opts.openid}/stream_messages]`,
+          0,
+          `/v2/users/${this.opts.openid}/stream_messages`,
+          undefined,
+          undefined,
+          "aborted",
+        ));
+      };
+      const onInternalAbort = () => {
+        cleanup();
+        resolve();
+      };
+
+      if (external?.aborted) {
+        onExternalAbort();
+        return;
+      }
+      if (internal.aborted) {
+        onInternalAbort();
+        return;
+      }
+
+      external?.addEventListener("abort", onExternalAbort, { once: true });
+      internal.addEventListener("abort", onInternalAbort, { once: true });
+    });
+  }
+
   // ============ Internal ============
 
   private async flush(state: StreamInputState): Promise<MessageResponse | undefined> {
+    this.ensureNotAborted();
     if (this.flushInProgress) {
       return undefined;
     }
@@ -226,17 +331,30 @@ export class StreamSession {
    */
   private async sendWithRetry(req: StreamMessageRequest): Promise<MessageResponse | undefined> {
     for (let attempt = 0; attempt <= MAX_FLUSH_RETRIES; attempt++) {
+      if (this.internalAbort.signal.aborted) return undefined;
       try {
-        return await this.api.sendC2CStreamMessage(this.opts.creds, this.opts.openid, req);
+        return await this.api.sendC2CStreamMessage(
+          this.opts.creds,
+          this.opts.openid,
+          req,
+          { signal: this.combinedAbort.signal, timeoutMs: this.opts.timeoutMs },
+        );
       } catch (err: unknown) {
+        if (this.opts.signal?.aborted) throw err;
+        if (this.internalAbort.signal.aborted) return undefined;
         if (!this.isRateLimitError(err) || attempt >= MAX_FLUSH_RETRIES) {
           throw err;
         }
-        const delay = RATE_LIMIT_BASE_DELAY_MS * Math.pow(2, attempt);
+        const retryAfterMs = isApiError(err) ? err.retryAfterMs : undefined;
+        if (retryAfterMs !== undefined && retryAfterMs > MAX_STREAM_RETRY_AFTER_MS) {
+          throw err;
+        }
+        const delay = Math.max(RATE_LIMIT_BASE_DELAY_MS * Math.pow(2, attempt), retryAfterMs ?? 0);
         this.opts.logger?.debug?.(
           `[qqbot:stream] rate limited, retry ${attempt + 1}/${MAX_FLUSH_RETRIES} after ${delay}ms`,
         );
-        await new Promise((r) => setTimeout(r, delay));
+        await this.delay(delay);
+        if (this.internalAbort.signal.aborted) return undefined;
         // Advance index for the retry to avoid stale index conflict
         req.index = this.index++;
       }
@@ -244,12 +362,10 @@ export class StreamSession {
     return undefined;
   }
 
-  /** Check if an error is a rate-limit error (QQ err_code 50002 or HTTP 429). */
+  /** Retry only stream throttling that the platform explicitly reports as retryable. */
   private isRateLimitError(err: unknown): boolean {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("rate limit")) return true;
-    const code = (err as Record<string, unknown>)?.code ?? (err as Record<string, unknown>)?.err_code;
-    if (code === 50002 || code === 429) return true;
-    return false;
+    if (!isApiError(err)) return false;
+    return isPlatformErrorCode(err, 40113004)
+      || (err.httpStatus === 429 && describePlatformError(err)?.retry !== "never");
   }
 }

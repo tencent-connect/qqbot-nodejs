@@ -12,25 +12,26 @@
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as https from "node:https";
 import {
   ApiError,
   MediaFileType,
   type ChatScope,
   type Credentials,
   type Logger,
+  type OperationOptions,
   type UploadMediaResponse,
   type UploadPart,
   type UploadPrepareHashes,
   type UploadPrepareResponse,
 } from "../types.js";
 import { formatFileSize } from "../utils/format.js";
+import { executeOnce, NodeHttpsTransport, parseRetryAfterMs, type HttpTransport } from "./http-transport.js";
 import type { ApiClient } from "./api-client.js";
 import type { SanitizeFileNameFn, UploadCacheAdapter } from "./media.js";
 import {
   buildPartFinishPersistentPolicy,
-  COMPLETE_UPLOAD_RETRY_POLICY,
-  PART_FINISH_RETRY_POLICY,
+  INTERNAL_COMPLETE_UPLOAD_RETRY_POLICY,
+  INTERNAL_PART_FINISH_RETRY_POLICY,
   UPLOAD_PREPARE_FALLBACK_CODE,
   withRetry,
 } from "./retry.js";
@@ -64,7 +65,7 @@ export type ChunkedMediaSource =
   | { kind: "localPath"; path: string; size: number }
   | { kind: "buffer"; buffer: Buffer; fileName?: string };
 
-export interface UploadChunkedOptions {
+export interface UploadChunkedOptions extends OperationOptions {
   scope: ChatScope;
   targetId: string;
   fileType: MediaFileType;
@@ -141,17 +142,29 @@ export class ChunkedMediaApi {
 
     const { upload_id, parts } = prepareResp;
     const block_size = prepareResp.block_size;
+    const uploadConfig = prepareResp.upload_config;
+    const configuredConcurrency = prepareResp.concurrency ?? uploadConfig?.concurrency;
+    const configuredRetryTimeout = prepareResp.retry_timeout ?? uploadConfig?.retry_timeout;
     const maxConcurrent = Math.min(
-      prepareResp.concurrency ? prepareResp.concurrency : DEFAULT_CONCURRENT_PARTS,
+      configuredConcurrency ? configuredConcurrency : DEFAULT_CONCURRENT_PARTS,
       MAX_CONCURRENT_PARTS,
     );
-    const retryTimeoutMs = prepareResp.retry_timeout
-      ? Math.min(prepareResp.retry_timeout * 1000, MAX_PART_FINISH_RETRY_TIMEOUT_MS)
+    const retryTimeoutMs = configuredRetryTimeout
+      ? Math.min(configuredRetryTimeout * 1000, MAX_PART_FINISH_RETRY_TIMEOUT_MS)
       : undefined;
 
     this.logger?.info?.(
       `${prefix} prepared: upload_id=${upload_id} block=${formatFileSize(block_size)} parts=${parts.length} concurrency=${maxConcurrent}`,
     );
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(opts.signal?.reason);
+    if (opts.signal?.aborted) {
+      controller.abort(opts.signal.reason);
+    } else {
+      opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const chunkSignal = controller.signal;
 
     let completedParts = 0;
     let uploadedBytes = 0;
@@ -175,9 +188,11 @@ export class ChunkedMediaApi {
         parts.length,
         this.logger,
         prefix,
+        { signal: chunkSignal, timeoutMs: opts.timeoutMs },
+        cosTransportOverride,
       );
 
-      await this.callUploadPartFinish(opts, upload_id, partIndex, length, md5Hex, retryTimeoutMs);
+      await this.callUploadPartFinish(opts, upload_id, partIndex, length, md5Hex, retryTimeoutMs, chunkSignal);
 
       completedParts++;
       uploadedBytes += length;
@@ -193,29 +208,34 @@ export class ChunkedMediaApi {
       });
     };
 
-    await runWithConcurrency(
-      parts.map((part) => () => uploadPart(part)),
-      maxConcurrent,
-    );
-
-    this.logger?.info?.(`${prefix} all parts uploaded, completing...`);
-
-    const result = await this.callCompleteUpload(opts, upload_id);
-    this.logger?.info?.(`${prefix} completed: file_uuid=${result.file_uuid} ttl=${result.ttl}s`);
-
-    if (this.cache && result.file_info && result.ttl > 0) {
-      this.cache.set(
-        hashes.md5,
-        opts.scope,
-        opts.targetId,
-        opts.fileType,
-        result.file_info,
-        result.file_uuid,
-        result.ttl,
+    try {
+      await runWithConcurrency(
+        parts.map((part) => () => uploadPart(part)),
+        maxConcurrent,
+        () => controller.abort(),
       );
-    }
 
-    return result;
+      this.logger?.info?.(`${prefix} all parts uploaded, completing...`);
+
+      const result = await this.callCompleteUpload(opts, upload_id, chunkSignal);
+      this.logger?.info?.(`${prefix} completed: file_uuid=${result.file_uuid} ttl=${result.ttl}s`);
+
+      if (this.cache && result.file_info && result.ttl > 0) {
+        this.cache.set(
+          hashes.md5,
+          opts.scope,
+          opts.targetId,
+          opts.fileType,
+          result.file_info,
+          result.file_uuid,
+          result.ttl,
+        );
+      }
+
+      return result;
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   private async callUploadPrepare(
@@ -225,7 +245,7 @@ export class ChunkedMediaApi {
     hashes: UploadPrepareHashes,
     pathLabel: string,
   ): Promise<UploadPrepareResponse> {
-    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
+    const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret, opts);
     const path = uploadPreparePath(opts.scope, opts.targetId);
     try {
       return await this.client.request<UploadPrepareResponse>(
@@ -240,7 +260,7 @@ export class ChunkedMediaApi {
           sha1: hashes.sha1,
           md5_10m: hashes.md5_10m,
         },
-        { uploadRequest: true },
+        { uploadRequest: true, signal: opts.signal, timeoutMs: opts.timeoutMs },
       );
     } catch (err) {
       if (err instanceof ApiError && err.bizCode === UPLOAD_PREPARE_FALLBACK_CODE) {
@@ -257,14 +277,16 @@ export class ChunkedMediaApi {
     blockSize: number,
     md5: string,
     retryTimeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<void> {
-    const persistentPolicy = buildPartFinishPersistentPolicy(retryTimeoutMs);
+    const persistentPolicy = buildPartFinishPersistentPolicy(retryTimeoutMs, undefined, 3);
     const path = uploadPartFinishPath(opts.scope, opts.targetId);
     await withRetry(
       async () => {
         const token = await this.tokenManager.getAccessToken(
           opts.creds.appId,
           opts.creds.clientSecret,
+          { signal, timeoutMs: opts.timeoutMs },
         );
         return this.client.request(
           token,
@@ -276,18 +298,20 @@ export class ChunkedMediaApi {
             block_size: blockSize,
             md5,
           },
-          { uploadRequest: true },
+          { uploadRequest: true, signal, timeoutMs: opts.timeoutMs },
         );
       },
-      PART_FINISH_RETRY_POLICY,
+      INTERNAL_PART_FINISH_RETRY_POLICY,
       persistentPolicy,
       this.logger,
+      signal,
     );
   }
 
   private async callCompleteUpload(
     opts: UploadChunkedOptions,
     uploadId: string,
+    signal?: AbortSignal,
   ): Promise<UploadMediaResponse> {
     const path = uploadCompletePath(opts.scope, opts.targetId);
     return withRetry(
@@ -295,18 +319,20 @@ export class ChunkedMediaApi {
         const token = await this.tokenManager.getAccessToken(
           opts.creds.appId,
           opts.creds.clientSecret,
+          { signal, timeoutMs: opts.timeoutMs },
         );
         return this.client.request<UploadMediaResponse>(
           token,
           "POST",
           path,
           { upload_id: uploadId },
-          { uploadRequest: true },
+          { uploadRequest: true, signal, timeoutMs: opts.timeoutMs },
         );
       },
-      COMPLETE_UPLOAD_RETRY_POLICY,
+      INTERNAL_COMPLETE_UPLOAD_RETRY_POLICY,
       undefined,
       this.logger,
+      signal,
     );
   }
 }
@@ -401,117 +427,159 @@ const PART_UPLOAD_MAX_RETRIES = 2;
  * PUT data to COS via raw https.request, bypassing fetch/undici.
  * Used because Node.js fetch can fail unpredictably in long-running processes.
  */
-function putToCOS(
-  presignedUrl: string,
-  data: Buffer,
-  signal: AbortSignal,
-): Promise<{ status: number; etag: string; requestId: string }> {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(presignedUrl);
-    const req = https.request(
-      parsed,
-      {
-        method: "PUT",
-        headers: { "Content-Length": String(data.length) },
-        signal,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          const etag = (res.headers.etag ?? "").replace(/"/g, "");
-          const requestId = res.headers["x-cos-request-id"]?.toString() ?? "-";
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve({ status: res.statusCode, etag, requestId });
-          } else {
-            reject(
-              new Error(
-                `COS PUT failed: ${res.statusCode} ${res.statusMessage ?? ""} - ${
-                  Buffer.concat(chunks).toString().slice(0, 120)
-                }`,
-              ),
-            );
-          }
-        });
-        res.on("error", reject);
-      },
-    );
-    req.on("error", (err) => {
-      // Suppress DOMException typings from AbortSignal error events
-      reject(err as unknown as Error);
-    });
-    req.end(data);
-  });
+const COS_TRANSPORT = new NodeHttpsTransport();
+let cosTransportOverride: HttpTransport | undefined;
+
+/** @internal Test-only transport override; not part of the public package surface. */
+export function setCOSTransportForTests(transport?: HttpTransport): void {
+  cosTransportOverride = transport;
 }
 
-async function putToPresignedUrl(
+export async function putToPresignedUrl(
   presignedUrl: string,
   data: Buffer,
   partIndex: number,
   totalParts: number,
   logger: Logger | undefined,
   prefix: string,
+  options: OperationOptions = {},
+  transport: HttpTransport = COS_TRANSPORT,
 ): Promise<void> {
+  const { signal, timeoutMs } = options;
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= PART_UPLOAD_MAX_RETRIES; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), PART_UPLOAD_TIMEOUT_MS);
+    if (signal?.aborted) {
+      throw new ApiError(
+        `Chunked presigned PUT aborted [part ${partIndex}/${totalParts}]`,
+        0,
+        "/chunked-put",
+        undefined,
+        undefined,
+        "aborted",
+      );
+    }
 
     try {
-      const startTime = Date.now();
-      const { etag, requestId } = await putToCOS(
-        presignedUrl,
-        data,
-        controller.signal,
+      const raw = await executeOnce(
+        {
+          method: "PUT",
+          url: presignedUrl,
+          body: data,
+          errorPath: "/chunked-put",
+          timeoutMs,
+          signal,
+        },
+        transport,
+        PART_UPLOAD_TIMEOUT_MS,
       );
-      const elapsed = Date.now() - startTime;
 
-      logger?.debug?.(
-        `${prefix} PUT part ${partIndex}/${totalParts} OK (${elapsed}ms ETag=${etag} requestId=${requestId})`,
-      );
+      if (raw.status < 200 || raw.status >= 300) {
+        const detail = new TextDecoder().decode(raw.body).slice(0, 120);
+        if (raw.status === 403) {
+          throw new ApiError(
+            `Chunked presigned PUT forbidden [part ${partIndex}/${totalParts}]`,
+            403,
+            "/chunked-put",
+            undefined,
+            undefined,
+            undefined,
+            { traceId: raw.traceId },
+          );
+        }
+        throw new ApiError(
+          `COS PUT failed: ${raw.status} [part ${partIndex}/${totalParts}]${detail ? `: ${detail}` : ""}`,
+          raw.status,
+          "/chunked-put",
+          undefined,
+          undefined,
+          undefined,
+          { traceId: raw.traceId, retryAfterMs: parseRetryAfterMs(raw.headers.get("retry-after")) },
+        );
+      }
+
+      logger?.debug?.(`${prefix} PUT part ${partIndex}/${totalParts} OK`);
       return;
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      const code = (err as NodeJS.ErrnoException).code ?? "none";
-      const causeMsg = (() => {
-        const c = err instanceof Error ? err.cause : undefined;
-        return c instanceof Error ? c.message : "none";
-      })();
-      if (lastError.name === "AbortError") {
-        lastError = new Error(
-          `Part ${partIndex}/${totalParts} upload timeout after ${PART_UPLOAD_TIMEOUT_MS}ms`,
+      if (lastError instanceof ApiError && lastError.reason === "aborted") {
+        throw lastError;
+      }
+      if (lastError instanceof ApiError && lastError.httpStatus === 403) {
+        throw lastError;
+      }
+      if (
+        lastError instanceof ApiError
+        && lastError.httpStatus > 0
+        && lastError.httpStatus !== 408
+        && lastError.httpStatus !== 429
+        && lastError.httpStatus < 500
+      ) {
+        throw lastError;
+      }
+      if (signal?.aborted) {
+        throw new ApiError(
+          `Chunked presigned PUT aborted [part ${partIndex}/${totalParts}]`,
+          0,
+          "/chunked-put",
+          undefined,
+          undefined,
+          "aborted",
+          { cause: lastError },
         );
       }
+
       if (attempt < PART_UPLOAD_MAX_RETRIES) {
-        const delay = 1000 * 2 ** attempt;
+        const retryAfterMs = lastError instanceof ApiError ? lastError.retryAfterMs : undefined;
+        if (retryAfterMs !== undefined && retryAfterMs > 30_000) {
+          throw lastError;
+        }
+        const delay = Math.max(1000 * 2 ** attempt, retryAfterMs ?? 0);
         (logger?.warn ?? logger?.error)?.(
-          `${prefix} PUT part ${partIndex}/${totalParts} attempt ${attempt + 1} failed (${lastError.message.slice(0, 120)} code=${code} cause=${causeMsg}), retrying in ${delay}ms`,
+          `${prefix} PUT part ${partIndex}/${totalParts} attempt ${attempt + 1} failed (${lastError.message.slice(0, 120)}), retrying in ${delay}ms`,
         );
-        await sleep(delay);
-      } else {
-        (logger?.error)?.(
-          `${prefix} PUT part ${partIndex}/${totalParts} all retries exhausted (code=${code} cause=${causeMsg})`,
-        );
+        await sleep(delay, signal);
       }
-    } finally {
-      clearTimeout(timeoutId);
     }
   }
 
   throw lastError ?? new Error(`Part ${partIndex}/${totalParts} upload failed`);
 }
 
-async function runWithConcurrency(
+export async function runWithConcurrency(
   tasks: Array<() => Promise<void>>,
   maxConcurrent: number,
+  onError?: () => void,
 ): Promise<void> {
   for (let i = 0; i < tasks.length; i += maxConcurrent) {
     const batch = tasks.slice(i, i + maxConcurrent);
-    await Promise.all(batch.map((task) => task()));
+    let firstError: unknown;
+    await Promise.all(batch.map(async (task) => {
+      try {
+        await task();
+      } catch (error) {
+        firstError ??= error;
+        onError?.();
+      }
+    }));
+    if (firstError !== undefined) throw firstError;
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError("Chunked presigned PUT aborted", 0, "/chunked-put", undefined, undefined, "aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError("Chunked presigned PUT aborted", 0, "/chunked-put", undefined, undefined, "aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

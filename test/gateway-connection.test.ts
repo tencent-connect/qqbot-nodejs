@@ -5,6 +5,7 @@ import { GatewayConnection, type GatewayConnectionOptions } from '../src/protoco
 import { INVALID_SESSION_DELAY } from '../src/protocol/gateway/constants.js';
 import { GatewayError, GatewayErrorCode } from '../src/protocol/gateway/errors.js';
 import { resolveReconnectPolicy } from '../src/protocol/gateway/reconnect.js';
+import { ApiError } from '../src/index.js';
 import {
   FAST_RETRY,
   OP,
@@ -348,5 +349,30 @@ describe('GatewayConnection options', () => {
 
     controller.abort();
     await vi.waitFor(() => expect(run.status).toBe('resolved'));
+  });
+});
+
+
+describe('GatewayConnection rate-limit backoff', () => {
+  it('waits for RATE_LIMIT_DELAY before reconnecting after a rate-limited token fetch', async () => {
+    vi.useFakeTimers();
+    const getAccessToken = vi.fn(async () => {
+      throw new ApiError('rate limited', 429, '/app/getAppAccessToken', 100001);
+    });
+    const { gateway, controller } = connection({ getAccessToken });
+    const run = outcome(gateway.start());
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getAccessToken).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(getAccessToken).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(getAccessToken).toHaveBeenCalledTimes(2);
+
+    controller.abort();
+    await run;
+    vi.useRealTimers();
   });
 });
